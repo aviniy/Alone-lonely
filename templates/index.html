@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 단톡방</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <main class="app">
+        <header class="topbar">
+            <div>
+                <h1>AI 단톡방</h1>
+                <p>나 + 여러 AI가 같이 떠드는 로컬 그룹챗</p>
+            </div>
+            <button id="resetBtn" class="danger">대화 초기화</button>
+        </header>
+
+        <section class="members">
+            {% for agent in agents %}
+            <div class="member">
+                <span class="dot"></span>
+                <div>
+                    <strong>{{ agent.name }}</strong>
+                    <small>{{ agent.model }}</small>
+                </div>
+            </div>
+            {% endfor %}
+        </section>
+
+        <section id="chat" class="chat"></section>
+
+        <form id="chatForm" class="composer">
+            <textarea id="messageInput" placeholder="메시지를 입력해..." rows="1" autocomplete="off"></textarea>
+            <button id="sendBtn" type="submit">전송</button>
+        </form>
+    </main>
+    <script src="/static/app.js"></script>
+</body>
+</html>
