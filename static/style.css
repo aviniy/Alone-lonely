@@ -15,7 +15,7 @@ body {
     margin: 0; display: grid; grid-template-columns: 264px minmax(0,1fr);
     height: 100vh; height: 100dvh; overflow: hidden;
 }
-button, textarea { font: inherit; color: inherit; }
+button, textarea, input { font: inherit; color: inherit; }
 button {
     display: inline-flex; align-items: center; justify-content: center; gap: 9px;
     padding: 0; border: 0; background: transparent; cursor: pointer;
@@ -64,6 +64,11 @@ header {
 h1 { font-size: 17px; letter-spacing: -.5px; }
 .title small { color: var(--muted); font-size: 12px; }
 .mode { font-size: 12px; background: #eeebfa; color: var(--accent); border-radius: 50px; font-weight: bold; padding: 5px 11px; }
+#authBtn {
+    flex: none; min-height: 36px; padding: 0 14px; border: 1px solid #d9d2ee; border-radius: 11px;
+    color: #493999; background: white; font-size: 13px; font-weight: 700;
+}
+#authBtn:enabled:hover { background: #f3efff; border-color: #beb3eb; }
 #actions {
     position: absolute; top: 62px; right: 29px; z-index: 2; display: grid; width: 172px;
     border-radius: 15px; border: 1px solid var(--line); background: white; padding: 5px;
@@ -136,6 +141,30 @@ dialog p { margin-top: 6px; font-size: 14px; }
 dialog form { display: flex; justify-content: end; gap: 12px; margin-top: 22px; }
 dialog button { border-radius: 11px; padding: 8px 15px; }
 dialog button[value=delete] { color: white; background: #ae3838; }
+#loginDialog { width: 380px; box-shadow: 0 18px 60px #21193f26; }
+#loginTitle { display: flex; align-items: center; gap: 8px; letter-spacing: -.5px; }
+#loginTitle .icon { color: var(--accent); width: 22px; height: 22px; }
+#loginInfo { color: #645e76; margin-top: 12px; }
+#loginForm { display: block; }
+#loginForm label { display: block; font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+#password {
+    width: 100%; font-size: 16px; border-radius: 12px; padding: 10px 12px;
+    border: 1px solid #d8d2e7; background: #fdfcfe;
+}
+#password:focus { outline: 3px solid #ebe6ff; border-color: var(--accent); }
+#password[aria-invalid=true] { border-color: #b24141; }
+#loginError { font-size: 13px; color: #a53434; overflow-wrap: anywhere; }
+.login-actions { display: flex; justify-content: end; gap: 8px; margin-top: 20px; }
+.login-actions button { min-height: 42px; font-weight: 600; font-size: 14px; }
+#loginCancel:enabled:hover { background: #f2f0f8; }
+#loginSubmit, #checkAgain { background: var(--accent); color: white; padding: 9px 20px; border-radius: 11px; }
+#loginSubmit:enabled:hover, #checkAgain:hover { background: #4633a1; }
+#sessionGuard { display: none; }
+.checking-session > :not(#sessionGuard) { visibility: hidden; }
+.checking-session #sessionGuard {
+    display: grid; position: fixed; inset: 0; padding: 24px; text-align: center;
+    place-content: center; justify-items: center; gap: 18px; background: #fdfcfa; z-index: 5;
+}
 @media (max-width: 800px) {
     body { grid-template-columns: minmax(0,1fr); }
     .mobile { display: inline-flex !important; }
@@ -144,6 +173,8 @@ dialog button[value=delete] { color: white; background: #ae3838; }
     #scrim { position: fixed; inset: 0; z-index: 3; }
     #closeSidebar { margin-left: auto; }
     header { padding: 0 10px; gap: 7px; height: 65px; }
+    #authBtn { padding-inline: 10px; font-size: 12px; }
+    [data-web-login] .title small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #actions { right: 12px; top: 54px; }
     #timeline { padding: 10px 4% 12px; }
     .dock { width: 92%; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
@@ -162,6 +193,10 @@ dialog button[value=delete] { color: white; background: #ae3838; }
     .message img { width: 33px; }
     .bubble .body { padding: 9px 13px; }
     .mode { padding: 4px 8px; font-size: 11px; }
+}
+@media (max-width: 380px) {
+    [data-web-login] .title small { display: none; }
+    [data-web-login] header { gap: 4px; padding-inline: 6px; }
 }
 @media (max-height: 700px) {
     .trio img { width: 55px; }

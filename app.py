@@ -152,8 +152,10 @@ class Gateway:
         return who, self.complete(agent, history, prompt, 350)
 
 
-def create_app(gateway=None, password=None, max_turns=8):
+def create_app(gateway=None, password=None, max_turns=8, *, web=None):
     live = gateway is not None
+    if live and web is not None:
+        raise ValueError("한 가지 인증 방식만 선택해 주세요.")
     if live and (not password or len(password) < 12):
         raise ValueError("본인 전용 접속 암호는 12자 이상이어야 합니다.")
     expected = hashlib.sha256(password.encode()).digest() if live else None
@@ -161,6 +163,8 @@ def create_app(gateway=None, password=None, max_turns=8):
     slots = threading.BoundedSemaphore(2)
     app = Flask(__name__)
     app.config.update(MAX_CONTENT_LENGTH=256 * 1024)
+    if web is not None:
+        web.attach(app)
 
     @app.before_request
     def protect_owner():
@@ -192,24 +196,38 @@ def create_app(gateway=None, password=None, max_turns=8):
 
     @app.get("/")
     def index():
-        return render_template("index.html", agents=AGENTS, live=live,
+        session = web.current() if web else None
+        return render_template("index.html", agents=AGENTS, live=live or session is not None,
+                               web_login=web is not None,
+                               history_id=session.history_id if session else "",
                                max_turns=max_turns, max_text=MAX_TEXT)
 
     @app.post("/api/turn")
     def next_turn():
         if not request.is_json or request.headers.get("X-Alone-Client") != "web":
             return jsonify(error="채팅 화면을 다시 열어 주세요."), 400
+        target = gateway
+        if web:
+            # A tab opened before login must never forward its demo history.
+            mode = request.headers.get("X-Alone-Mode")
+            if mode == "owner":
+                session = web.current(touch=True)
+                if not session:
+                    return jsonify(error="로그인이 만료됐어요. 다시 로그인해 주세요."), 401
+                target = session.gateway
+            elif mode != "demo":
+                return jsonify(error="페이지를 새로고침해 주세요."), 400
         try:
             messages, forced, count = parse_turn(request.get_json(silent=True))
         except (ValueError, RecursionError):
             return jsonify(error="메시지 내용이나 길이를 확인해 주세요."), 400
         if count >= max_turns:
             return jsonify(done=True, reason="limit")
-        if live:
+        if target is not None:
             if not slots.acquire(blocking=False):
                 return jsonify(error="답변을 작성 중이에요. 잠시 뒤 다시 시도해 주세요."), 429
             try:
-                reply = gateway.reply(messages, forced)
+                reply = target.reply(messages, forced)
             except GatewayError:
                 return jsonify(error="AI에 연결하지 못했어요. API 설정과 사용량을 확인해 주세요."), 502
             finally:
@@ -226,20 +244,26 @@ def create_app(gateway=None, password=None, max_turns=8):
     return app
 
 
-# The public WSGI entry point never reads a credential or enables the gateway.
+# Importing the default app never enables the gateway.
 app = create_app()
+
+
+def gateway_url(interactive=False):
+    # Use the repository's sample only for the public gateway URL, never its key.
+    sample = dotenv_values(ROOT / ".env.example", interpolate=False)
+    base = os.getenv("API_BASE_URL") or sample.get("API_BASE_URL") or ""
+    route = os.getenv("API_PATH") or sample.get("API_PATH") or "/chat/completions/"
+    if not base and interactive:
+        base = input("API_BASE_URL (https) > ").strip()
+    if not base:
+        raise ValueError("API_BASE_URL을 지정해 주세요.")
+    return base.rstrip("/") + "/" + route.lstrip("/")
 
 
 def owner_app():
     if not sys.stdin.isatty():
         raise SystemExit("개인 모드는 대화형 터미널에서 실행해 주세요.")
-    # Use the repository's sample only for the public gateway URL, never its key.
-    sample = dotenv_values(ROOT / ".env.example", interpolate=False)
-    base = os.getenv("API_BASE_URL") or sample.get("API_BASE_URL") or ""
-    route = os.getenv("API_PATH") or sample.get("API_PATH") or "/chat/completions/"
-    if not base:
-        base = input("API_BASE_URL (https) > ").strip()
-    url = base.rstrip("/") + "/" + route.lstrip("/")
+    url = gateway_url(interactive=True)
     print(f"API 호스트 {urlsplit(url).hostname} · 브라우저 사용자 owner")
     with warnings.catch_warnings():
         warnings.simplefilter("error", GetPassWarning)
@@ -250,13 +274,35 @@ def owner_app():
     return create_app(Gateway(url, key), password, os.getenv("MAX_AI_TURNS", "8"))
 
 
+def create_web_app(vault_path, origin):
+    from web_login import WebLogin
+
+    url = gateway_url()
+    web = WebLogin(vault_path, origin, lambda key: Gateway(url, key))
+    return create_app(web=web, max_turns=os.getenv("MAX_AI_TURNS", "8"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--owner", action="store_true", help="SSH 전용 실제 모델 모드")
-    parser.add_argument("--port", type=int, default=5000)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--owner", action="store_true", help="SSH 전용 실제 모델 모드")
+    mode.add_argument("--web-origin", help="웹 로그인에 허용할 HTTPS 출처")
+    parser.add_argument("--vault", type=Path, help="암호화된 API 키 파일")
+    bind = parser.add_mutually_exclusive_group()
+    bind.add_argument("--port", type=int, default=5000)
+    bind.add_argument("--unix-socket", help="리버스 프록시 전용 유닉스 소켓")
     args = parser.parse_args()
-    application = owner_app() if args.owner else app
-    print("개인 모드" if args.owner else "예시 대화", f"http://127.0.0.1:{args.port}/", flush=True)
-    serve(application, host="127.0.0.1", port=args.port, threads=4,
+    if bool(args.web_origin) != bool(args.vault):
+        parser.error("--web-origin과 --vault를 함께 지정해 주세요.")
+    if args.web_origin:
+        application = create_web_app(args.vault, args.web_origin)
+    else:
+        application = owner_app() if args.owner else app
+    if args.unix_socket:
+        endpoint = dict(unix_socket=args.unix_socket, unix_socket_perms="600")
+    else:
+        endpoint = dict(host="127.0.0.1", port=args.port)
+        print(f"http://127.0.0.1:{args.port}/", flush=True)
+    serve(application, **endpoint, threads=4,
           max_request_body_size=262144, connection_limit=48, channel_timeout=110,
           expose_tracebacks=False)

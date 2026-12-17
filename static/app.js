@@ -1,8 +1,12 @@
 "use strict";
 
 const $ = id => document.getElementById(id);
-const live = document.body.dataset.mode === "owner";
-const storageKey = "alone:v2:" + document.body.dataset.mode;
+const {mode, historyId} = document.body.dataset;
+const live = mode === "owner";
+const webLogin = document.body.dataset.webLogin === "true";
+const privateTab = webLogin && live;
+const ownerPrefix = "alone:v2:owner:" + location.pathname + ":";
+const storageKey = privateTab ? ownerPrefix + historyId : "alone:v2:" + mode;
 const timeline = $("timeline");
 const input = $("messageInput");
 const buttons = [...document.querySelectorAll(".people [data-id]")];
@@ -34,7 +38,15 @@ function warnStorage() {
 
 function loadRooms() {
     try {
-        const payload = JSON.parse(localStorage.getItem(storageKey) || "[]");
+        if (webLogin) {
+            // Drop expired conversations on a fresh navigation in this tab.
+            for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                const key = sessionStorage.key(i);
+                if (key?.startsWith(ownerPrefix) && key !== storageKey) sessionStorage.removeItem(key);
+            }
+        }
+        const storage = privateTab ? sessionStorage : localStorage;
+        const payload = JSON.parse(storage.getItem(storageKey) || "[]");
         if (Array.isArray(payload)) return payload.filter(item => item && typeof item.id === "string" &&
             Array.isArray(item.messages) && item.messages.every(msg =>
                 msg && typeof msg.content === "string" && Number.isFinite(msg.at) &&
@@ -51,7 +63,8 @@ let room = rooms[0];
 
 function save() {
     try {
-        localStorage.setItem(storageKey, JSON.stringify(rooms.filter(r => r.messages.length)));
+        const storage = privateTab ? sessionStorage : localStorage;
+        storage.setItem(storageKey, JSON.stringify(rooms.filter(r => r.messages.length)));
         $("storageNotice").hidden = true;
     } catch {
         warnStorage();
@@ -133,6 +146,140 @@ function cancel() {
     $("typing").hidden = $("stopBtn").hidden = true;
 }
 
+function post(endpoint, payload, signal) {
+    const headers = {"Content-Type": "application/json", "X-Alone-Client": "web"};
+    if (webLogin && endpoint === "turn") headers["X-Alone-Mode"] = mode;
+    return fetch("./api/" + endpoint, {
+        method: "POST", headers, body: JSON.stringify(payload), signal, redirect: "error",
+    });
+}
+
+let changingMode = false;
+let sessionCheck = 0;
+const authChanges = webLogin && typeof BroadcastChannel !== "undefined" ?
+    new BroadcastChannel("alone:login:" + location.pathname) : null;
+
+function reloadMode() {
+    changingMode = true;
+    cancel();
+    if (privateTab) {
+        try { sessionStorage.removeItem(storageKey); } catch { /* Storage unavailable. */ }
+        drafts.clear();
+        input.value = "";
+        $("chat").replaceChildren();
+        $("rooms").replaceChildren();
+        $("roomTitle").textContent = "";
+    }
+    document.body.hidden = true;
+    location.reload();
+}
+
+function concealHistory() {
+    if (!privateTab) return;
+    $("confirmDelete").close();
+    document.body.classList.add("checking-session");
+    $("sessionGuard").querySelector("p").textContent = "로그인 상태를 확인하고 있어요.";
+    $("checkAgain").hidden = true;
+}
+
+async function verifySession() {
+    if (changingMode || document.hidden) return;
+    const check = ++sessionCheck;
+    try {
+        const res = await fetch("./api/session", {cache: "no-store", signal: AbortSignal.timeout(10000)});
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (check !== sessionCheck || changingMode || document.hidden) return;
+        if (typeof data.history_id !== "string") throw new Error();
+        if (data.history_id !== historyId) return reloadMode();
+        document.body.classList.remove("checking-session");
+    } catch {
+        if (!privateTab || check !== sessionCheck || changingMode) return;
+        concealHistory();
+        $("sessionGuard").querySelector("p").textContent = "로그인 상태를 확인할 수 없어요. 연결을 확인해 주세요.";
+        $("checkAgain").hidden = false;
+    }
+}
+
+async function changeLogin() {
+    if (changingMode) return;
+    changingMode = true;
+    sessionCheck++;
+    cancel();
+    notice();
+    const submit = live ? $("authBtn") : $("loginSubmit");
+    const label = submit.textContent;
+    submit.textContent = live ? "로그아웃 중" : "로그인 중";
+    submit.disabled = true;
+    const password = $("password");
+    if (!live) {
+        $("loginError").textContent = "";
+        password.removeAttribute("aria-invalid");
+        password.disabled = $("loginCancel").disabled = true;
+    }
+    let error;
+    try {
+        const pending = post(live ? "logout" : "login", live ? {} : {password: password.value},
+            AbortSignal.timeout(15000));
+        if (password) password.value = "";
+        const res = await pending;
+        const data = await res.json().catch(() => ({}));
+        if ((res.ok && data.ok === true) || (live && res.status === 401)) {
+            authChanges?.postMessage({signedOut: live ? historyId : null});
+            return reloadMode();
+        }
+        error = data.error || (live ? "로그아웃하지 못했어요." : "로그인하지 못했어요.");
+    } catch {
+        error = "연결을 확인하고 다시 시도해 주세요.";
+    }
+    changingMode = false;
+    submit.textContent = label;
+    submit.disabled = false;
+    if (live) {
+        notice(error);
+        verifySession();
+    } else {
+        password.value = "";
+        password.disabled = $("loginCancel").disabled = false;
+        password.setAttribute("aria-invalid", "true");
+        $("loginError").textContent = error;
+        password.focus();
+    }
+}
+
+if (webLogin) {
+    if (live) {
+        $("authBtn").onclick = changeLogin;
+        $("checkAgain").onclick = () => { concealHistory(); verifySession(); };
+        setInterval(verifySession, 60000);
+    } else {
+        const dialog = $("loginDialog");
+        $("authBtn").onclick = () => {
+            $("loginError").textContent = "";
+            $("password").removeAttribute("aria-invalid");
+            dialog.showModal();
+        };
+        $("loginForm").onsubmit = e => { e.preventDefault(); changeLogin(); };
+        $("loginCancel").onclick = () => dialog.close();
+        dialog.oncancel = e => { if (changingMode) e.preventDefault(); };
+        dialog.onclose = () => { $("password").value = ""; };
+    }
+    if (authChanges) authChanges.onmessage = event => {
+        if (privateTab && event.data?.signedOut === historyId) return reloadMode();
+        concealHistory();
+        verifySession();
+    };
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) concealHistory();
+        else verifySession();
+    });
+    window.addEventListener("pagehide", () => {
+        if (live) concealHistory();
+        else $("password").value = "";
+    });
+    window.addEventListener("pageshow", e => { if (e.persisted) verifySession(); });
+}
+
 function switchRoom(next) {
     sidebar(false);
     menu(false);
@@ -167,14 +314,10 @@ async function conversation(first) {
             if (!live) await new Promise(resolve => setTimeout(resolve, 550));
             if (currentRun !== run) return;
             const recent = room.messages.slice(-30);
-            const res = await fetch("./api/turn", {
-                method: "POST",
-                headers: {"Content-Type": "application/json", "X-Alone-Client": "web"},
-                body: JSON.stringify({messages: recent, forced_agent: forced}),
-                signal: run.signal
-            });
+            const res = await post("turn", {messages: recent, forced_agent: forced}, run.signal);
             const data = await res.json().catch(() => ({}));
             if (currentRun !== run) return;
+            if (webLogin && (res.status === 409 || (live && res.status === 401))) return reloadMode();
             if (!res.ok || (!data.done && !people[data.message?.agent_id])) {
                 retryAgent = forced;
                 notice(data.error || "응답을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.", true);
@@ -197,7 +340,7 @@ async function conversation(first) {
 
 function send(text) {
     text = text.trim();
-    if (!text) return;
+    if (!text || changingMode) return;
     cancel();
     const first = picked;
     setPicked(null);

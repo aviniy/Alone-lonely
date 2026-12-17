@@ -8,7 +8,8 @@
     <link rel="stylesheet" href="./static/style.css">
     <script src="./static/app.js" defer></script>
 </head>
-<body data-mode="{{ 'owner' if live else 'demo' }}" data-limit="{{ max_turns }}">
+<body data-mode="{{ 'owner' if live else 'demo' }}" data-limit="{{ max_turns }}"
+      {% if web_login %}data-web-login="true" data-history-id="{{ history_id|default('') }}"{% endif %}>
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
         <symbol id="new" viewBox="0 0 24 24"><path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M10 14l1-4 8-8 3 3-8 8z"/></symbol>
         <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
@@ -18,6 +19,7 @@
         <symbol id="room" viewBox="0 0 24 24"><path d="M21 11a9 8 0 0 1-9 8 10 10 0 0 1-4-.8L3 20l1.5-4.8A8 8 0 0 1 3 11a9 8 0 0 1 18 0Z"/></symbol>
         <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
         <symbol id="bin" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7"/></symbol>
+        <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
     </svg>
     {% macro icon(id) -%}<svg class="icon" aria-hidden="true"><use href="#{{ id }}"/></svg>{%- endmacro %}
     <div id="scrim" hidden></div>
@@ -32,6 +34,7 @@
         <nav id="rooms" aria-label="최근 대화"></nav>
         <footer><strong>{{ '개인 모드' if live else '예시 대화 모드' }}</strong>
             <p>{{ '최근 대화가 설정한 AI 서비스로 전송돼요.' if live else '미리 준비한 답변으로 체험할 수 있어요. 실제 AI에는 연결하지 않아요.' }}</p>
+            {% if web_login and live %}<p>30분간 대화가 없거나 로그인 후 8시간이 지나면 자동으로 로그아웃돼요.</p>{% endif %}
         </footer>
     </aside>
     <main>
@@ -42,6 +45,9 @@
                 <small>나 · 루나 · 하이쿠 · 제미니</small>
             </div>
             <span class="mode">{{ '개인' if live else '예시 대화' }}</span>
+            {% if web_login %}
+            <button id="authBtn" type="button"{% if not live %} aria-haspopup="dialog" aria-controls="loginDialog"{% endif %}>{{ '로그아웃' if live else '로그인' }}</button>
+            {% endif %}
             <button id="moreBtn" class="plain" aria-label="대화 관리" aria-controls="actions" aria-expanded="false">{{ icon("more") }}</button>
             <div id="actions" hidden>
                 <button id="exportBtn">{{ icon("down") }}텍스트로 저장</button>
@@ -80,9 +86,29 @@
                 <textarea id="messageInput" rows="1" aria-label="메시지" placeholder="메시지를 입력해 봐" maxlength="{{ max_text }}"></textarea>
                 <button id="sendBtn" aria-label="메시지 보내기" type="submit" disabled>{{ icon("send") }}</button>
             </form>
-            <small class="privacy">대화 기록은 이 브라우저에만 저장돼요. <span>Shift + Enter로 줄바꿈</span></small>
+            <small class="privacy">{{ '개인 대화는 이 탭에만 저장되고 로그아웃하면 지워져요.' if web_login and live else '대화 기록은 이 브라우저에만 저장돼요.' }} <span>Shift + Enter로 줄바꿈</span></small>
         </div>
     </main>
+    {% if web_login and not live %}
+    <dialog id="loginDialog" aria-labelledby="loginTitle" aria-describedby="loginInfo">
+        <h2 id="loginTitle">{{ icon("lock") }}개인 모드 로그인</h2>
+        <p id="loginInfo">소유자만 로그인할 수 있어요. 개인 모드에서는 최근 대화가 설정한 AI 서비스로 전송돼요.</p>
+        <form id="loginForm" method="dialog" autocomplete="off">
+            <label for="password">접속 암호</label>
+            <input id="password" type="password" autocomplete="off" required autofocus aria-describedby="loginError">
+            <p id="loginError" role="alert"></p>
+            <div class="login-actions">
+                <button id="loginCancel" type="button">취소</button>
+                <button id="loginSubmit" type="submit">로그인</button>
+            </div>
+        </form>
+    </dialog>
+    {% elif web_login and live %}
+    <section id="sessionGuard" role="status">
+        <p>로그인 상태를 확인하고 있어요.</p>
+        <button id="checkAgain" hidden>다시 확인</button>
+    </section>
+    {% endif %}
     <dialog id="confirmDelete" aria-labelledby="deleteTitle">
         <h2 id="deleteTitle">이 대화를 삭제할까?</h2>
         <p>이 브라우저에서 삭제하면 복구할 수 없어.</p>
