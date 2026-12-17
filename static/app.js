@@ -1,129 +1,294 @@
-const chat = document.getElementById("chat");
-const form = document.getElementById("chatForm");
-const input = document.getElementById("messageInput");
-const resetBtn = document.getElementById("resetBtn");
+"use strict";
 
-let aiChatRunning = false;
-let lastSpeaker = null;
-let pendingForcedAgent = null;
+const $ = id => document.getElementById(id);
+const live = document.body.dataset.mode === "owner";
+const storageKey = "alone:v2:" + document.body.dataset.mode;
+const timeline = $("timeline");
+const input = $("messageInput");
+const buttons = [...document.querySelectorAll(".people [data-id]")];
+const people = Object.fromEntries(buttons.map(button => [button.dataset.id, {
+    name: button.dataset.name, avatar: button.querySelector("img").src
+}]));
+const clock = new Intl.DateTimeFormat("ko-KR", {hour: "numeric", minute: "2-digit"});
+const drafts = new Map();
+let currentRun = null;
+let picked = null;
+let composing = false;
+let retryAgent = null;
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+function node(tag, text, className) {
+    const el = document.createElement(tag);
+    if (text !== undefined) el.textContent = text;
+    if (className) el.className = className;
+    return el;
 }
 
-function addMessage(item) {
-    const wrap = document.createElement("div");
-    wrap.className = `message ${item.speaker}`;
-
-    const bubble = document.createElement("div");
-    bubble.className = "bubble";
-
-    const name = document.createElement("div");
-    name.className = "name";
-    name.textContent = item.name;
-
-    const text = document.createElement("div");
-    text.className = "text";
-    text.textContent = item.content;
-
-    bubble.appendChild(name);
-    bubble.appendChild(text);
-    wrap.appendChild(bubble);
-    chat.appendChild(wrap);
-    chat.scrollTop = chat.scrollHeight;
+function newRoom() {
+    return {id: crypto.randomUUID(), messages: []};
 }
 
-async function loadHistory() {
-    const res = await fetch("/api/history");
-    const data = await res.json();
-    chat.innerHTML = "";
-    data.messages.forEach(addMessage);
+function warnStorage() {
+    $("storageNotice").hidden = false;
+    $("storageNotice").textContent = "이 브라우저에 기록을 저장하지 못했어요. 필요한 대화는 텍스트로 저장해 주세요.";
 }
 
-async function runAIChat() {
-    if (aiChatRunning) return;
-    aiChatRunning = true;
-
-    const maxTurns = 20;
-
-    for (let i = 0; i < maxTurns; i++) {
-        await sleep(800 + Math.random() * 1200);
-
-        const forcedAgent = pendingForcedAgent;
-        pendingForcedAgent = null;
-
-        const turnRes = await fetch("/api/next-turn", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                last_speaker: lastSpeaker,
-                forced_agent: forcedAgent
-            })
-        });
-
-        if (!turnRes.ok) {
-            console.error("AI 요청 실패");
-            break;
-        }
-
-        const turnData = await turnRes.json();
-        if (turnData.done) break;
-
-        if (turnData.message) {
-            addMessage(turnData.message);
-            lastSpeaker = turnData.message.agent_id;
-        }
-
-        await sleep(700 + Math.random() * 1300);
-    }
-
-    aiChatRunning = false;
-}
-
-form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const message = input.value.trim();
-    if (!message) return;
-
-    addMessage({ speaker: "user", name: "나", content: message });
-    input.value = "";
-    input.focus();
-
+function loadRooms() {
     try {
-        const res = await fetch("/api/send-user", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ message })
-        });
-
-        const data = await res.json();
-        if (!res.ok) {
-            console.error(data.error);
-            return;
-        }
-
-        if (data.mentioned_agent) {
-            pendingForcedAgent = data.mentioned_agent;
-        }
-
-        runAIChat();
-    } catch (error) {
-        console.error(error);
+        const payload = JSON.parse(localStorage.getItem(storageKey) || "[]");
+        if (Array.isArray(payload)) return payload.filter(item => item && typeof item.id === "string" &&
+            Array.isArray(item.messages) && item.messages.every(msg =>
+                msg && typeof msg.content === "string" && Number.isFinite(msg.at) &&
+                (msg.speaker === "user" || (msg.speaker === "ai" && Object.hasOwn(people, msg.agent_id)))));
+    } catch {
+        warnStorage();
     }
-});
+    return [];
+}
 
-input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+const rooms = loadRooms();
+if (!rooms.length) rooms.push(newRoom());
+let room = rooms[0];
+
+function save() {
+    try {
+        localStorage.setItem(storageKey, JSON.stringify(rooms.filter(r => r.messages.length)));
+        $("storageNotice").hidden = true;
+    } catch {
+        warnStorage();
+    }
+}
+
+function title(r) {
+    return r.messages[0]?.content.replace(/\s+/g, " ").slice(0, 55) || "새 대화";
+}
+
+function renderRooms() {
+    $("roomTitle").textContent = title(room);
+    $("rooms").replaceChildren();
+    $("exportBtn").disabled = !room.messages.length;
+    for (const r of rooms) {
+        const button = node("button");
+        if (r === room) button.setAttribute("aria-current", "true");
+        const icon = document.querySelector("#newRoom svg").cloneNode(true);
+        icon.querySelector("use").setAttribute("href", "#room");
+        button.append(icon, node("span", title(r)));
+        button.title = title(r);
+        button.onclick = () => switchRoom(r);
+        $("rooms").append(button);
+    }
+}
+
+function showMessage(item) {
+    const wrap = node("article", undefined, "message " + item.speaker);
+    const bubble = node("div", undefined, "bubble");
+    if (item.speaker === "ai") {
+        const person = people[item.agent_id];
+        const img = node("img");
+        img.src = person.avatar;
+        img.alt = "";
+        wrap.append(img);
+        bubble.append(node("strong", person.name));
+    }
+    const date = new Date(item.at);
+    const time = node("time", clock.format(date));
+    time.dateTime = date.toISOString();
+    time.title = date.toLocaleString("ko-KR");
+    bubble.append(node("p", item.content, "body"), time);
+    wrap.append(bubble);
+    $("chat").append(wrap);
+}
+
+function append(item) {
+    const follow = item.speaker === "user" ||
+        timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop < 120;
+    const message = {...item, at: Date.now()};
+    room.messages.push(message);
+    $("welcome").hidden = true;
+    showMessage(message);
+    save();
+    if (follow) timeline.scrollTop = timeline.scrollHeight;
+}
+
+function setPicked(agent) {
+    picked = agent;
+    for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.id === picked));
+    input.placeholder = picked ? people[picked].name + "에게 먼저 물어봐" : "메시지를 입력해 봐";
+}
+
+function resize() {
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+    $("sendBtn").disabled = !input.value.trim();
+}
+
+function notice(text = "", retry = false) {
+    $("notice").hidden = !text;
+    $("notice").querySelector("span").textContent = text;
+    $("retry").hidden = !retry;
+}
+
+function cancel() {
+    currentRun?.abort();
+    currentRun = null;
+    $("typing").hidden = $("stopBtn").hidden = true;
+}
+
+function switchRoom(next) {
+    sidebar(false);
+    menu(false);
+    if (next !== room) {
+        cancel();
+        notice();
+        drafts.set(room.id, input.value);
+        room = next;
+        input.value = drafts.get(room.id) || "";
+        setPicked(null);
+        resize();
+    }
+    renderRooms();
+    $("chat").replaceChildren();
+    $("welcome").hidden = !!room.messages.length;
+    room.messages.forEach(showMessage);
+    timeline.scrollTop = timeline.scrollHeight;
+}
+
+async function conversation(first) {
+    cancel();
+    notice();
+    const run = new AbortController();
+    currentRun = run;
+    $("typing").hidden = $("stopBtn").hidden = false;
+    let forced = first;
+    try {
+        const limit = Number(document.body.dataset.limit);
+        for (let i = 0; i < limit; i++) {
+            $("typing").querySelector("span").textContent = forced ?
+                people[forced].name + " 작성 중" : "답변을 준비하고 있어요";
+            if (!live) await new Promise(resolve => setTimeout(resolve, 550));
+            if (currentRun !== run) return;
+            const recent = room.messages.slice(-30);
+            const res = await fetch("./api/turn", {
+                method: "POST",
+                headers: {"Content-Type": "application/json", "X-Alone-Client": "web"},
+                body: JSON.stringify({messages: recent, forced_agent: forced}),
+                signal: run.signal
+            });
+            const data = await res.json().catch(() => ({}));
+            if (currentRun !== run) return;
+            if (!res.ok || (!data.done && !people[data.message?.agent_id])) {
+                retryAgent = forced;
+                notice(data.error || "응답을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.", true);
+                return;
+            }
+            if (data.done) return;
+            append(data.message);
+            forced = null;
+            if (!live && i === 2) return;
+        }
+    } catch {
+        if (currentRun === run) {
+            retryAgent = forced;
+            notice("연결이 끊겼어요. 메시지는 남아 있어요.", true);
+        }
+    } finally {
+        if (currentRun === run) cancel();
+    }
+}
+
+function send(text) {
+    text = text.trim();
+    if (!text) return;
+    cancel();
+    const first = picked;
+    setPicked(null);
+    input.value = "";
+    drafts.delete(room.id);
+    resize();
+    rooms.splice(rooms.indexOf(room), 1);
+    rooms.unshift(room);
+    append({speaker: "user", content: text});
+    renderRooms();
+    conversation(first);
+}
+
+function sidebar(open) {
+    $("sidebar").classList.toggle("open", open);
+    $("scrim").hidden = !open;
+    $("openSidebar").setAttribute("aria-expanded", String(open));
+    if (open) $("closeSidebar").focus();
+}
+
+function menu(open) {
+    $("actions").hidden = !open;
+    $("moreBtn").setAttribute("aria-expanded", String(open));
+}
+
+$("chatForm").onsubmit = e => {
+    e.preventDefault();
+    if (composing) return;
+    send(input.value);
+    input.focus();
+};
+input.oninput = resize;
+input.oncompositionstart = () => { composing = true; };
+input.oncompositionend = () => { composing = false; resize(); };
+input.onkeydown = e => {
+    if (e.key === "Enter" && !e.shiftKey && !composing && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
-        form.requestSubmit();
+        $("chatForm").requestSubmit();
     }
+};
+buttons.forEach(b => b.onclick = () => {
+    setPicked(b.dataset.id === picked ? null : b.dataset.id);
+    input.focus();
 });
-
-resetBtn.addEventListener("click", async () => {
-    await fetch("/api/reset", { method: "POST" });
-    chat.innerHTML = "";
-    lastSpeaker = null;
-    pendingForcedAgent = null;
+document.querySelectorAll("[data-prompt]").forEach(b => b.onclick = () => send(b.dataset.prompt));
+$("stopBtn").onclick = () => {
+    cancel();
+    notice("대화를 멈췄어요. 새 메시지로 이어 가세요.");
+};
+$("retry").onclick = () => conversation(retryAgent);
+$("openSidebar").onclick = () => sidebar(true);
+$("closeSidebar").onclick = $("scrim").onclick = () => sidebar(false);
+$("moreBtn").onclick = () => menu($("actions").hidden);
+document.addEventListener("click", e => {
+    if (!e.target.closest("#moreBtn, #actions")) menu(false);
 });
-
-loadHistory();
+document.addEventListener("keydown", e => {
+    if (e.key === "Escape") { menu(false); sidebar(false); }
+});
+$("newRoom").onclick = () => {
+    if (!rooms.some(r => !r.messages.length)) rooms.unshift(newRoom());
+    switchRoom(rooms.find(r => !r.messages.length));
+    input.focus();
+};
+$("deleteBtn").onclick = () => {
+    menu(false);
+    $("confirmDelete").returnValue = "";
+    $("confirmDelete").showModal();
+};
+$("confirmDelete").onclose = () => {
+    if ($("confirmDelete").returnValue !== "delete") return;
+    cancel();
+    const deleted = room.id;
+    rooms.splice(rooms.indexOf(room), 1);
+    if (!rooms.length) rooms.push(newRoom());
+    save();
+    switchRoom(rooms[0]);
+    drafts.delete(deleted);
+};
+$("exportBtn").onclick = () => {
+    menu(false);
+    const text = room.messages.map(m => {
+        const name = m.speaker === "user" ? "나" : people[m.agent_id].name;
+        return "[" + new Date(m.at).toLocaleString("ko-KR") + "] " + name + "\n" + m.content;
+    }).join("\n\n");
+    const file = URL.createObjectURL(new Blob(["\uFEFF", text], {type: "text/plain;charset=utf-8"}));
+    const link = node("a");
+    link.href = file;
+    link.download = "alone-" + room.id.slice(0, 8) + ".txt";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(file), 1000);
+};
+switchRoom(room);
+resize();

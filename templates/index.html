@@ -1,40 +1,92 @@
 <!doctype html>
 <html lang="ko">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI 단톡방</title>
-    <link rel="stylesheet" href="/static/style.css">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Alone, Lonely · 단톡방</title>
+    <link rel="icon" href="./static/luna.svg">
+    <link rel="stylesheet" href="./static/style.css">
+    <script src="./static/app.js" defer></script>
 </head>
-<body>
-    <main class="app">
-        <header class="topbar">
-            <div>
-                <h1>AI 단톡방</h1>
-                <p>나 + 여러 AI가 같이 떠드는 로컬 그룹챗</p>
+<body data-mode="{{ 'owner' if live else 'demo' }}" data-limit="{{ max_turns }}">
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="new" viewBox="0 0 24 24"><path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M10 14l1-4 8-8 3 3-8 8z"/></symbol>
+        <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+        <symbol id="more" viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="4"/></symbol>
+        <symbol id="send" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+        <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+        <symbol id="room" viewBox="0 0 24 24"><path d="M21 11a9 8 0 0 1-9 8 10 10 0 0 1-4-.8L3 20l1.5-4.8A8 8 0 0 1 3 11a9 8 0 0 1 18 0Z"/></symbol>
+        <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+        <symbol id="bin" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7"/></symbol>
+    </svg>
+    {% macro icon(id) -%}<svg class="icon" aria-hidden="true"><use href="#{{ id }}"/></svg>{%- endmacro %}
+    <div id="scrim" hidden></div>
+    <aside id="sidebar" aria-label="대화 목록">
+        <div class="brand">
+            <svg viewBox="0 0 36 36" aria-hidden="true"><path fill="#5446b8" d="M29 21A14 14 0 1 1 15 4c-5 12 4 19 14 17Z"/><path fill="#ed9844" d="m25 2 1.9 6.1L33 10l-6.1 1.9L25 18l-1.9-6.1L17 10l6.1-1.9Z"/></svg>
+            Alone, Lonely
+            <button id="closeSidebar" class="plain mobile" aria-label="대화 목록 닫기">{{ icon("close") }}</button>
+        </div>
+        <button id="newRoom">{{ icon("new") }}새 대화</button>
+        <h2>최근 대화</h2>
+        <nav id="rooms" aria-label="최근 대화"></nav>
+        <footer><strong>{{ '개인 모드' if live else '예시 대화 모드' }}</strong>
+            <p>{{ '최근 대화가 설정한 AI 서비스로 전송돼요.' if live else '미리 준비한 답변으로 체험할 수 있어요. 실제 AI에는 연결하지 않아요.' }}</p>
+        </footer>
+    </aside>
+    <main>
+        <header>
+            <button id="openSidebar" class="plain mobile" aria-label="대화 목록 열기" aria-controls="sidebar" aria-expanded="false">{{ icon("menu") }}</button>
+            <div class="title">
+                <h1 id="roomTitle">새 대화</h1>
+                <small>나 · 루나 · 하이쿠 · 제미니</small>
             </div>
-            <button id="resetBtn" class="danger">대화 초기화</button>
+            <span class="mode">{{ '개인' if live else '예시 대화' }}</span>
+            <button id="moreBtn" class="plain" aria-label="대화 관리" aria-controls="actions" aria-expanded="false">{{ icon("more") }}</button>
+            <div id="actions" hidden>
+                <button id="exportBtn">{{ icon("down") }}텍스트로 저장</button>
+                <button id="deleteBtn">{{ icon("bin") }}대화 삭제</button>
+            </div>
         </header>
-
-        <section class="members">
-            {% for agent in agents %}
-            <div class="member">
-                <span class="dot"></span>
-                <div>
-                    <strong>{{ agent.name }}</strong>
-                    <small>{{ agent.model }}</small>
+        <div id="timeline">
+            <section id="welcome">
+                <div class="trio" aria-hidden="true">
+                    {% for a in agents %}<img src="./static/{{ a.avatar }}.svg" alt="">{% endfor %}
                 </div>
+                <h2>오늘은 무슨 얘기 할까?</h2>
+                <p>{{ '세 친구와 대화하다가 언제든 끼어들어 봐.' if live else '관심 가는 주제를 고르면 세 친구가 이야기를 시작해.' }}</p>
+                <div class="prompts">
+                    {% for emoji, text in [('🍳', '오늘 저녁 뭐 먹을까?'), ('📷', '주말에 뭐 하고 놀까?'), ('🎲', '셋이서 끝말잇기 해 봐')] %}
+                    <button data-prompt="{{ text }}"><span aria-hidden="true">{{ emoji }}</span>{{ text }}<span aria-hidden="true">↗</span></button>
+                    {% endfor %}
+                </div>
+            </section>
+            <section id="chat" role="log" aria-label="대화 내용" aria-live="polite"></section>
+            <div id="typing" role="status" hidden><i></i><i></i><i></i><span></span></div>
+        </div>
+        <div class="dock">
+            <div id="storageNotice" role="status" hidden></div>
+            <div id="notice" role="status" hidden><span></span><button id="retry" hidden>다시 시도</button></div>
+            <div class="people" role="group" aria-label="먼저 답할 친구 선택">
+                <small>먼저 답할 친구</small>
+                {% for a in agents %}
+                <button data-id="{{ a.id }}" data-name="{{ a.name }}" aria-pressed="false" title="{{ a.label }}">
+                    <img src="./static/{{ a.avatar }}.svg" alt="">{{ a.name }}
+                </button>
+                {% endfor %}
+                <button id="stopBtn" hidden><i></i>멈춤</button>
             </div>
-            {% endfor %}
-        </section>
-
-        <section id="chat" class="chat"></section>
-
-        <form id="chatForm" class="composer">
-            <textarea id="messageInput" placeholder="메시지를 입력해..." rows="1" autocomplete="off"></textarea>
-            <button id="sendBtn" type="submit">전송</button>
-        </form>
+            <form id="chatForm">
+                <textarea id="messageInput" rows="1" aria-label="메시지" placeholder="메시지를 입력해 봐" maxlength="{{ max_text }}"></textarea>
+                <button id="sendBtn" aria-label="메시지 보내기" type="submit" disabled>{{ icon("send") }}</button>
+            </form>
+            <small class="privacy">대화 기록은 이 브라우저에만 저장돼요. <span>Shift + Enter로 줄바꿈</span></small>
+        </div>
     </main>
-    <script src="/static/app.js"></script>
+    <dialog id="confirmDelete" aria-labelledby="deleteTitle">
+        <h2 id="deleteTitle">이 대화를 삭제할까?</h2>
+        <p>이 브라우저에서 삭제하면 복구할 수 없어.</p>
+        <form method="dialog"><button value="cancel" autofocus>취소</button><button value="delete">삭제</button></form>
+    </dialog>
 </body>
 </html>

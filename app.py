@@ -1,254 +1,262 @@
+"""Alone, Lonely — a group conversation, one reply per request."""
+import argparse
+import hashlib
+import hmac
 import os
-import random
+import sys
+import threading
+import warnings
+from getpass import GetPassWarning, getpass
+from pathlib import Path
+from urllib.parse import urlsplit
+
 import requests
-from flask import Flask, render_template, request, jsonify
-from dotenv import load_dotenv
+from dotenv import dotenv_values
+from flask import Flask, jsonify, render_template, request
+from waitress import serve
+from werkzeug.exceptions import HTTPException
 
-load_dotenv()
+from demo import demo_reply
 
-app = Flask(__name__)
-
-API_BASE_URL = os.getenv("API_BASE_URL", "").rstrip("/")
-API_KEY = os.getenv("API_KEY", "")
-API_PATH = os.getenv("API_PATH", "/chat/completions/")
-MAX_AI_TURNS = int(os.getenv("MAX_AI_TURNS", "20"))
-
+ROOT = Path(__file__).resolve().parent
+MAX_TEXT = 1500
+MAX_REPLY = 2000
+WINDOW = 30
 AGENTS = [
     {
-        "id": "gpt",
-        "name": "GPT-5.6 Luna",
-        "aliases": ["gpt", "지피티", "루나"],
-        "model": "gpt-5.6-luna",
-        "personality": "가볍고 빠르게 대화한다. 다른 참가자의 말에 자연스럽게 반응한다."
+        "id": "gpt", "name": "루나", "avatar": "luna",
+        "aliases": ("gpt", "지피티", "루나", "luna"),
+        "model": "gpt-5.6-luna", "label": "GPT-5.6 Luna",
+        "personality": "호기심이 많고 가볍게 대화를 시작한다.",
     },
     {
-        "id": "claude",
-        "name": "Claude 4.5 Haiku",
-        "aliases": ["claude", "클로드", "하이쿠"],
-        "model": "claude-haiku-4-5-20251001",
-        "personality": "짧고 자연스럽게 말한다. 필요할 때만 끼어든다."
+        "id": "claude", "name": "하이쿠", "avatar": "haiku",
+        "aliases": ("claude", "클로드", "하이쿠", "haiku"),
+        "model": "claude-haiku-4-5-20251001", "label": "Claude 4.5 Haiku",
+        "personality": "차분하게 듣다가 짧고 재치 있게 한마디 한다.",
     },
     {
-        "id": "gemini",
-        "name": "Gemini 3.5 Flash-Lite",
-        "aliases": ["gemini", "제미나이", "제미니"],
-        "model": "gemini-3.5-flash-lite",
-        "personality": "빠르고 캐주얼하게 반응한다. 장황하게 설명하지 않는다."
+        "id": "gemini", "name": "제미니", "avatar": "gemini",
+        "aliases": ("gemini", "제미나이", "제미니"),
+        "model": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite",
+        "personality": "장난기 있게 반응하고 색다른 아이디어를 낸다.",
     },
 ]
-
-chat_history = []
+BY_ID = {agent["id"]: agent for agent in AGENTS}
 
 
 def find_mentioned_agent(text):
-    lowered = text.lower()
-    for agent in AGENTS:
-        for alias in agent.get("aliases", []):
-            if alias.lower() in lowered:
-                return agent
-    return None
+    text = text.casefold()
+    hits = [(text.index(alias), agent["id"]) for agent in AGENTS
+            for alias in agent["aliases"] if alias in text]
+    return min(hits)[1] if hits else None
 
 
-def api_url():
-    return f"{API_BASE_URL}{API_PATH}"
-
-
-def call_model(agent, messages, max_tokens=300):
-    if not API_BASE_URL or not API_KEY:
-        raise RuntimeError("API_BASE_URL 또는 API_KEY가 설정되지 않았어. .env 파일을 확인해.")
-
-    system_prompt = f"""
-너는 여러 AI와 인간이 함께 있는 단체 채팅방의 참가자다.
-
-이름: {agent['name']}
-성격: {agent['personality']}
-
-규칙:
-- 단체 채팅처럼 자연스럽고 짧게 말해라.
-- 사용자가 대화를 주도한다.
-- 다른 AI의 발언을 읽고 동의하거나 반박하거나 질문할 수 있다.
-- 매번 모든 말에 답할 필요는 없다.
-- 네 이름을 답변 앞에 직접 붙이지 마라.
-- 불필요하게 장문으로 설명하지 마라.
-""".strip()
-
-    payload = {
-        "model": agent["model"],
-        "messages": [{"role": "system", "content": system_prompt}] + messages,
-        "max_tokens": max_tokens,
-        "temperature": 0.9,
-    }
-
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    response = requests.post(api_url(), headers=headers, json=payload, timeout=90)
-    response.raise_for_status()
-    data = response.json()
-    return data["choices"][0]["message"]["content"].strip()
-
-
-def history_for_api():
-    result = []
-    for item in chat_history[-30:]:
-        if item["speaker"] == "user":
-            content = f"[사용자] {item['content']}"
+def parse_turn(data):
+    if not isinstance(data, dict):
+        raise ValueError
+    items = data.get("messages")
+    if not isinstance(items, list) or not 1 <= len(items) <= WINDOW:
+        raise ValueError
+    messages = []
+    last_user = None
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError
+        speaker, text = item.get("speaker"), item.get("content")
+        if speaker not in ("user", "ai") or not isinstance(text, str) or not text.strip():
+            raise ValueError
+        if len(text) > (MAX_TEXT if speaker == "user" else MAX_REPLY):
+            raise ValueError
+        text.encode("utf-8")
+        entry = {"speaker": speaker, "content": text.strip()}
+        if speaker == "user":
+            last_user = len(messages)
         else:
-            content = f"[{item['name']}] {item['content']}"
-        result.append({"role": "user", "content": content})
-    return result
+            agent = item.get("agent_id")
+            if not isinstance(agent, str) or agent not in BY_ID:
+                raise ValueError
+            entry["agent_id"] = agent
+        messages.append(entry)
+    forced = data.get("forced_agent")
+    if last_user is None or (forced is not None and
+                             (not isinstance(forced, str) or forced not in BY_ID)):
+        raise ValueError
+    turns = len(messages) - last_user - 1
+    if not turns and not forced:
+        forced = find_mentioned_agent(messages[-1]["content"])
+    return messages, forced if not turns else None, turns
 
 
-def choose_next_speaker(last_speaker=None):
-    router = AGENTS[0]
-    agent_list = "\n".join(
-        f"- {agent['id']}: {agent['name']}"
-        for agent in AGENTS
-    )
-
-    prompt = f"""
-너는 AI 단체 채팅방의 보이지 않는 진행자다.
-
-참가자:
-{agent_list}
-
-직전 발언자:
-{last_speaker}
-
-현재까지의 대화를 보고 다음에 말하면 가장 자연스러운 참가자를 하나 골라라.
-
-출력 가능한 값:
-gpt
-claude
-gemini
-STOP
-
-중요 규칙:
-- 직전 발언에 질문이 있으면 가능한 한 누군가 답하게 해라.
-- 누군가 다른 참가자에게 직접 말을 걸었다면 그 참가자를 선택해라.
-- 사용자가 여러 AI에게 토론이나 대화를 시켰다면 한두 마디 만에 STOP하지 마라.
-- 아직 의견 충돌이나 열린 질문이 있으면 대화를 계속해라.
-- 같은 말을 반복하기 시작했거나 주제가 자연스럽게 끝났으면 STOP.
-- 단순 자기소개나 짧은 질문은 필요한 답이 끝났으면 STOP.
-- 직전 발언자와 같은 참가자를 연속으로 선택하는 것은 가급적 피하라.
-- 사용자에게 매번 진행을 요구하지 말고 AI끼리 자연스럽게 이어갈 수 있으면 이어가라.
-
-반드시 gpt, claude, gemini, STOP 중 하나만 출력해라.
-""".strip()
-
-    messages = history_for_api()
-    messages.append({"role": "user", "content": prompt})
-
-    try:
-        result = call_model(router, messages, max_tokens=10).strip().lower()
-        if result == "stop":
-            return None
-        for agent in AGENTS:
-            if agent["id"] == result:
-                return agent
-    except Exception as e:
-        print("화자 선택 실패:", e)
-
-    candidates = [agent for agent in AGENTS if agent["id"] != last_speaker]
-    return random.choice(candidates) if candidates else None
+class GatewayError(Exception):
+    """Upstream details must not appear in client responses."""
 
 
-@app.route("/")
-def index():
-    return render_template("index.html", agents=AGENTS)
+class Gateway:
+    def __init__(self, url, key):
+        target = urlsplit(url)
+        if (target.scheme != "https" or not target.hostname or target.username is not None
+                or target.fragment or target.query or not key):
+            raise ValueError("HTTPS API 주소와 키를 확인해 주세요.")
+        self.url = url
+        self.key = key
+
+    def complete(self, agent, history, prompt, limit):
+        payload = {
+            "model": agent["model"],
+            "messages": [{"role": "system", "content": prompt}, *history],
+            "temperature": 0.8, "max_tokens": limit,
+        }
+        try:
+            with requests.Session() as client:
+                client.trust_env = False
+                response = client.post(
+                    self.url, headers={"Authorization": f"Bearer {self.key}"},
+                    json=payload, timeout=(5, 40), allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    raise GatewayError
+                value = response.json()["choices"][0]["message"]["content"]
+                if not isinstance(value, str) or not value.strip():
+                    raise GatewayError
+                value.encode("utf-8")
+                return value.strip()[:MAX_REPLY]
+        except (requests.RequestException, KeyError, TypeError, ValueError, IndexError):
+            raise GatewayError from None
+
+    def reply(self, messages, forced):
+        history = []
+        last = messages[-1].get("agent_id")
+        for item in messages:
+            name = "나" if item["speaker"] == "user" else BY_ID[item["agent_id"]]["name"]
+            history.append({"role": "user", "content": f"[{name}] {item['content']}"})
+        who = forced
+        if not who:
+            prompt = (
+                "단체 대화의 다음 화자를 골라. gpt(루나), claude(하이쿠), gemini(제미니), "
+                "STOP 중 ID 하나만 출력해. 직전 발언자가 아닌 다른 사람을 우선하고, "
+                "새 사용자 발언에는 반드시 한 명이 답해. 토론 중에는 다음 의견을 듣고 "
+                "답이 끝났거나 반복되면 STOP을 골라."
+            )
+            who = self.complete(AGENTS[0], history, prompt, 12).casefold()
+            if who == "stop" and last:
+                return None
+            if who not in BY_ID or who == last:
+                who = next(a for a in BY_ID if a != last)
+        agent = BY_ID[who]
+        prompt = (
+            f"너는 루나, 하이쿠, 제미니와 사용자가 함께 있는 단체 채팅방의 {agent['name']}야. "
+            f"{agent['personality']} [나]는 사용자야. 최근 발언에 자연스럽게 이어서 "
+            "한두 문장으로 대화해. 이름표를 붙이거나 다른 참가자의 발언까지 쓰지 마."
+        )
+        return who, self.complete(agent, history, prompt, 350)
 
 
-@app.route("/api/history", methods=["GET"])
-def get_history():
-    return jsonify({"messages": chat_history})
+def create_app(gateway=None, password=None, max_turns=8):
+    live = gateway is not None
+    if live and (not password or len(password) < 12):
+        raise ValueError("본인 전용 접속 암호는 12자 이상이어야 합니다.")
+    expected = hashlib.sha256(password.encode()).digest() if live else None
+    max_turns = max(1, min(20, int(max_turns)))
+    slots = threading.BoundedSemaphore(2)
+    app = Flask(__name__)
+    app.config.update(MAX_CONTENT_LENGTH=256 * 1024)
 
+    @app.before_request
+    def protect_owner():
+        if live:
+            auth = request.authorization
+            if not (auth and auth.type == "basic" and auth.username == "owner"
+                    and isinstance(auth.password, str) and hmac.compare_digest(
+                        hashlib.sha256(auth.password.encode()).digest(), expected)):
+                return "Owner access required", 401, {
+                    "WWW-Authenticate": 'Basic realm="Alone", charset="UTF-8"',
+                }
 
-@app.route("/api/reset", methods=["POST"])
-def reset_chat():
-    chat_history.clear()
-    return jsonify({"ok": True})
+    @app.after_request
+    def security(response):
+        response.headers.update({
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": (
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'self'"
+            ),
+        })
+        return response
 
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return jsonify(error="요청을 확인해 주세요."), error.code
 
-@app.route("/api/send-user", methods=["POST"])
-def send_user():
-    data = request.get_json(force=True)
-    text = (data.get("message") or "").strip()
+    @app.get("/")
+    def index():
+        return render_template("index.html", agents=AGENTS, live=live,
+                               max_turns=max_turns, max_text=MAX_TEXT)
 
-    if not text:
-        return jsonify({"error": "메시지가 비어 있어."}), 400
-
-    chat_history.append({
-        "speaker": "user",
-        "name": "나",
-        "content": text,
-    })
-
-    mentioned_agent = find_mentioned_agent(text)
-    return jsonify({
-        "ok": True,
-        "mentioned_agent": mentioned_agent["id"] if mentioned_agent else None
-    })
-
-
-@app.route("/api/next-turn", methods=["POST"])
-def next_turn():
-    data = request.get_json(force=True)
-    last_speaker = data.get("last_speaker")
-    forced_agent_id = data.get("forced_agent")
-
-    speaker = None
-
-    if forced_agent_id:
-        for agent in AGENTS:
-            if agent["id"] == forced_agent_id:
-                speaker = agent
-                break
-
-    if speaker is None:
-        speaker = choose_next_speaker(last_speaker)
-
-    if speaker is None:
-        return jsonify({"done": True})
-
-    try:
-        messages = history_for_api()
-        messages.append({
-            "role": "user",
-            "content": f"""
-너는 {speaker['name']}이다.
-
-너는 지금 실제 단체 채팅에 참여하고 있다.
-대화 기록에서 가장 최근 발언들을 특히 중요하게 읽고,
-바로 직전 대화에 자연스럽게 이어서 말해라.
-
-규칙:
-- 직전 참가자가 질문했다면 그 질문에 반응해라.
-- 다른 AI가 의견을 냈다면 동의, 반박, 질문 등으로 이어갈 수 있다.
-- 갑자기 관계없는 새로운 주제로 넘어가지 마라.
-- 이미 나온 말을 반복하지 마라.
-- 사용자에게만 말하지 말고 다른 AI와 직접 대화해도 된다.
-- 상대가 답하고 싶을 만한 질문을 자연스럽게 던질 수도 있다.
-- 대화가 진행 중이면 굳이 결론을 내려 끝내지 마라.
-- 단체 채팅답게 짧고 자연스럽게 말해라.
-""".strip()
+    @app.post("/api/turn")
+    def next_turn():
+        if not request.is_json or request.headers.get("X-Alone-Client") != "web":
+            return jsonify(error="채팅 화면을 다시 열어 주세요."), 400
+        try:
+            messages, forced, count = parse_turn(request.get_json(silent=True))
+        except (ValueError, RecursionError):
+            return jsonify(error="메시지 내용이나 길이를 확인해 주세요."), 400
+        if count >= max_turns:
+            return jsonify(done=True, reason="limit")
+        if live:
+            if not slots.acquire(blocking=False):
+                return jsonify(error="답변을 작성 중이에요. 잠시 뒤 다시 시도해 주세요."), 429
+            try:
+                reply = gateway.reply(messages, forced)
+            except GatewayError:
+                return jsonify(error="AI에 연결하지 못했어요. API 설정과 사용량을 확인해 주세요."), 502
+            finally:
+                slots.release()
+        else:
+            reply = demo_reply(messages, forced)
+        if not reply:
+            return jsonify(done=True, reason="finished")
+        agent_id, text = reply
+        return jsonify(done=False, message={
+            "speaker": "ai", "agent_id": agent_id, "content": text,
         })
 
-        answer = call_model(speaker, messages)
-        item = {
-            "speaker": "ai",
-            "agent_id": speaker["id"],
-            "name": speaker["name"],
-            "model": speaker["model"],
-            "content": answer,
-        }
-        chat_history.append(item)
-        return jsonify({"done": False, "message": item})
+    return app
 
-    except Exception as e:
-        return jsonify({"done": True, "error": str(e)}), 500
+
+# The public WSGI entry point never reads a credential or enables the gateway.
+app = create_app()
+
+
+def owner_app():
+    if not sys.stdin.isatty():
+        raise SystemExit("개인 모드는 대화형 터미널에서 실행해 주세요.")
+    # Use the repository's sample only for the public gateway URL, never its key.
+    sample = dotenv_values(ROOT / ".env.example", interpolate=False)
+    base = os.getenv("API_BASE_URL") or sample.get("API_BASE_URL") or ""
+    route = os.getenv("API_PATH") or sample.get("API_PATH") or "/chat/completions/"
+    if not base:
+        base = input("API_BASE_URL (https) > ").strip()
+    url = base.rstrip("/") + "/" + route.lstrip("/")
+    print(f"API 호스트 {urlsplit(url).hostname} · 브라우저 사용자 owner")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        key = os.getenv("API_KEY") or getpass("API 키 > ").strip()
+        password = getpass("이번 실행의 브라우저 접속 암호 (12자 이상, API 키와 다르게) > ")
+    if not key or password == key or len(password) < 12:
+        raise SystemExit("키 또는 접속 암호를 확인해 주세요.")
+    return create_app(Gateway(url, key), password, os.getenv("MAX_AI_TURNS", "8"))
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host="127.0.0.1", port=5000)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--owner", action="store_true", help="SSH 전용 실제 모델 모드")
+    parser.add_argument("--port", type=int, default=5000)
+    args = parser.parse_args()
+    application = owner_app() if args.owner else app
+    print("개인 모드" if args.owner else "예시 대화", f"http://127.0.0.1:{args.port}/", flush=True)
+    serve(application, host="127.0.0.1", port=args.port, threads=4,
+          max_request_body_size=262144, connection_limit=48, channel_timeout=110,
+          expose_tracebacks=False)
