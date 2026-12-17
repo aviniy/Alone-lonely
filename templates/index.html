@@ -6,6 +6,8 @@
     <title>Alone, Lonely · 단톡방</title>
     <link rel="icon" href="./static/luna.svg">
     <link rel="stylesheet" href="./static/style.css">
+    <script src="./static/vendor/markdown-it/markdown-it.umd.min.js" defer></script>
+    <script src="./static/chat-text.js" defer></script>
     {% if live %}<script src="./static/participants.js" defer></script>{% endif %}
     <script src="./static/app.js" defer></script>
 </head>
@@ -87,6 +89,7 @@
             <div id="typing" role="status" hidden><i></i><i></i><i></i><span></span></div>
         </div>
         <div class="dock">
+            <button id="jumpLatest" type="button" hidden>{{ icon("down") }}최신 메시지</button>
             <div id="storageNotice" role="status" hidden></div>
             <div id="notice" role="status" hidden><span></span><button id="retry" hidden>다시 시도</button></div>
             {% if live %}
@@ -109,8 +112,9 @@
                 {% endfor %}
                 {% if live %}</div>{% else %}<button id="stopBtn" hidden><i></i>멈춤</button>{% endif %}
             </div>
+            <small id="lengthHint" hidden></small>
             <form id="chatForm">
-                <textarea id="messageInput" rows="1" aria-label="메시지" placeholder="메시지를 입력해 봐" maxlength="{{ max_text }}"></textarea>
+                <textarea id="messageInput" rows="1" aria-label="메시지" aria-describedby="lengthHint" placeholder="메시지를 입력해 봐" data-max-text="{{ max_text }}"></textarea>
                 <button id="sendBtn" aria-label="메시지 보내기" type="submit" disabled>{{ icon("send") }}</button>
             </form>
             <small class="privacy">{{ '개인 대화는 이 탭에만 저장되고 로그아웃하면 지워져요.' if web_login and live else '대화 기록은 이 브라우저에만 저장돼요.' }} <span>Shift + Enter로 줄바꿈</span></small>

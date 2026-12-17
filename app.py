@@ -18,12 +18,12 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 
 from demo import demo_reply
-from discussion import discuss, is_stop, validate_members
+from discussion import Completion, as_completion, discuss, is_stop, validate_members
 from model_catalog import CatalogError, ModelCatalog
 
 ROOT = Path(__file__).resolve().parent
-MAX_TEXT = 1500
-MAX_REPLY = 2000
+MAX_TEXT = 8000
+MAX_REPLY = 32768  # History sent back by the client, never a cut-off for generated text.
 WINDOW = 30
 AGENTS = [
     {
@@ -58,6 +58,9 @@ def find_mentioned_agent(text):
 def parse_turn(data, *, custom=False):
     if not isinstance(data, dict):
         raise ValueError
+    continuing = data.get("continue_reply", False)
+    if not isinstance(continuing, bool) or (continuing and not custom):
+        raise ValueError
     items = data.get("messages")
     if not isinstance(items, list) or not 1 <= len(items) <= WINDOW:
         raise ValueError
@@ -72,7 +75,7 @@ def parse_turn(data, *, custom=False):
         if len(text) > (MAX_TEXT if speaker == "user" else MAX_REPLY):
             raise ValueError
         text.encode("utf-8")
-        entry = {"speaker": speaker, "content": text.strip()}
+        entry = {"speaker": speaker, "content": text if custom else text.strip()}
         if speaker == "user":
             last_user = len(messages)
         else:
@@ -86,6 +89,12 @@ def parse_turn(data, *, custom=False):
     if last_user is None or (forced is not None and
                              (not isinstance(forced, str) or (not custom and forced not in BY_ID))):
         raise ValueError
+    if continuing:
+        last = messages[-1].get("agent_id")
+        selected = data.get("participants")
+        if (not last or forced not in (None, last)
+                or not isinstance(selected, list) or last not in selected):
+            raise ValueError
     turns = len(messages) - last_user - 1
     if not turns and not forced and not custom:
         forced = find_mentioned_agent(messages[-1]["content"])
@@ -130,7 +139,7 @@ class Gateway:
         payload = {
             "model": agent["model"],
             "messages": [{"role": "system", "content": prompt}, *history],
-            "max_tokens": 512,
+            "max_tokens": 4096,
         }
         try:
             with requests.Session() as client:
@@ -147,12 +156,13 @@ class Gateway:
                 if not isinstance(choice, dict):
                     raise ValueError
                 value = choice["message"]["content"]
+                truncated = choice.get("finish_reason") in ("length", "max_tokens")
                 if not isinstance(value, str) or not value.strip():
-                    if choice.get("finish_reason") == "length":
+                    if truncated:
                         raise GatewayError(agent, "토큰 한도에 도달해 답변이 비었어요. 질문을 나눠 보내 보세요.")
                     raise GatewayError(agent, "모델이 빈 답변을 보냈어요. 다른 친구를 지목해 보세요.")
                 value.encode("utf-8")
-                return value.strip()[:MAX_REPLY]
+                return Completion(value, truncated)
         except requests.Timeout:
             raise GatewayError(agent, "학교 API 응답 시간이 초과됐어요.") from None
         except requests.exceptions.SSLError:
@@ -177,7 +187,7 @@ class Gateway:
         prompt = (
             f"너는 루나, 하이쿠, 제미니와 사용자가 함께 있는 단체 채팅방의 {agent['name']}야. "
             f"{agent['personality']} [나]는 사용자야. 최근 발언에 자연스럽게 이어서 "
-            "한두 문장으로 대화해. 이름표를 붙이거나 다른 참가자의 발언까지 쓰지 마."
+            "대화하고, 설명이 필요하면 충분히 답해. 이름표를 붙이거나 다른 참가자의 발언까지 쓰지 마."
         )
         return agent["id"], self.complete(agent, history, prompt)
 
@@ -290,10 +300,10 @@ def create_app(gateway=None, password=None, max_turns=8, *, web=None):
                     result = discuss(target, data, messages, members, by_id)
                     if not result:
                         return jsonify(done=True, reason="finished")
-                    speaker, text, hint = result
-                    if not text:
+                    speaker, completion, hint = result
+                    if not completion.text.strip():
                         raise GatewayError(by_id[speaker], "답변이 비었어요. 다시 시도해 주세요.")
-                    reply = speaker, text
+                    reply = speaker, completion
                 else:
                     reply = target.reply(messages, forced)
             except GatewayError as error:
@@ -304,11 +314,15 @@ def create_app(gateway=None, password=None, max_turns=8, *, web=None):
             reply = demo_reply(messages, forced)
         if not reply:
             return jsonify(done=True, reason="finished")
-        agent_id, text = reply
+        agent_id, result = reply
+        text, truncated = as_completion(result)
+        if not custom and not truncated:
+            text = text.strip()
+        message = {"speaker": "ai", "agent_id": agent_id, "content": text}
+        if truncated:
+            message["truncated"] = True
         extra = {"next_agent": hint} if custom else {}
-        return jsonify(done=False, **extra, message={
-            "speaker": "ai", "agent_id": agent_id, "content": text,
-        })
+        return jsonify(done=False, **extra, message=message)
 
     return app
 

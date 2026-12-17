@@ -27,9 +27,12 @@ def turn(client, messages, **options):
     return client.post(TURN, data=body, content_type="application/json", headers=WEB)
 
 
-def upstream(text):
+def upstream(text, finish_reason=None):
     response = Mock(status_code=200)
-    response.json.return_value = {"choices": [{"message": {"content": text}}]}
+    choice = {"message": {"content": text}}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    response.json.return_value = {"choices": [choice]}
     return response
 
 
@@ -119,9 +122,16 @@ class PublicAppTests(AppTestCase):
                 self.assert_error(self.client.post(TURN, json=data, headers=WEB), 400)
 
     def test_accepts_exact_window_and_text_limits(self):
-        messages = [answer(content="가" * app.MAX_REPLY)] * (app.WINDOW - 1)
-        messages.append(user("나" * app.MAX_TEXT))
+        messages = [answer()] * (app.WINDOW - 2)
+        messages.extend([answer(content="🌙" * 32768), user("나" * 8000)])
         self.assertEqual(turn(self.client, messages).status_code, 200)
+        self.assert_error(turn(self.client, [user("나" * 8001)]), 400)
+        self.assert_error(turn(self.client, [answer(content="🌙" * 32769), user("질문")]), 400)
+
+    def test_utf8_body_limit_still_applies_to_valid_messages(self):
+        messages = [answer(content="🌙" * 32768)] * 2 + [user("질문")]
+        self.assertEqual(app.app.config["MAX_CONTENT_LENGTH"], 256 * 1024)
+        self.assert_error(turn(self.client, messages), 413)
 
 
 class OwnerAppTests(AppTestCase):
@@ -247,11 +257,49 @@ class OwnerAppTests(AppTestCase):
             self.assertEqual(self.http.post.call_count, count)
             payload = self.http.post.call_args.kwargs["json"]
             self.assertEqual(payload["model"], app.BY_ID[speaker]["model"])
-            self.assertEqual(payload["max_tokens"], 512)
+            self.assertEqual(payload["max_tokens"], 4096)
             self.assertNotIn("temperature", payload)
             messages.append(result.json["message"])
         self.assertTrue(turn(client, messages).json["done"])
         self.assertEqual(self.http.post.call_count, 3)
+
+    def test_generated_text_has_no_history_cutoff_or_extra_request(self):
+        text = "긴 답변\n" * 7000 + "마지막 문장."
+        self.http.post.side_effect = [upstream(text, "stop")]
+        response = turn(self.client, [user("자세히 설명해 줘")])
+        self.assertEqual(response.json, {"done": False, "message": answer(content=text)})
+        self.http.post.assert_called_once()
+
+    def test_only_upstream_length_limits_mark_nonempty_replies(self):
+        for reason in ("length", "max_tokens", "stop", "content_filter", None):
+            with self.subTest(reason=reason):
+                self.http.post.reset_mock()
+                self.http.post.side_effect = [upstream("작성 중", reason)]
+                response = turn(self.client, [user("글을 써 줘")])
+                expected = answer(content="작성 중")
+                if reason in ("length", "max_tokens"):
+                    expected["truncated"] = True
+                self.assertEqual(response.json, {"done": False, "message": expected})
+                self.http.post.assert_called_once()
+
+    def test_partial_debate_waits_for_manual_continuation_and_keeps_code_whitespace(self):
+        self.gateway.catalog.get = Mock(return_value=app.AGENTS)
+        options = {"participants": ["gpt", "claude"], "style": "debate"}
+        start = "@하이쿠 이 방법은 어때?\n```python\n" + "print(1)\n" * 300 + "if True:\n    "
+        suffix = "print('완료')\n```"
+        self.http.post.side_effect = [upstream(start, "length"), upstream(suffix, "stop")]
+        messages = [user("코드를 보여 줘")]
+        first = turn(self.client, messages, **options).json
+        self.assertEqual(first, {"done": False, "next_agent": None,
+                                 "message": {**answer(content=start), "truncated": True}})
+        self.http.post.assert_called_once()
+        messages.append(first["message"])
+        second = turn(self.client, messages, continue_reply=True, next_agent="claude", **options).json
+        self.assertEqual(second, {"done": False, "next_agent": None, "message": answer(content=suffix)})
+        self.assertEqual(self.http.post.call_count, 2)
+        sent = self.http.post.call_args.kwargs["json"]
+        self.assertEqual(sent["model"], app.BY_ID["gpt"]["model"])
+        self.assertEqual(sent["messages"][-1]["content"], "[루나] " + start)
 
     def test_history_is_scoped_to_the_request(self):
         self.http.post.side_effect = [upstream("첫 답"), upstream("새 답"), upstream("새 답")]
@@ -286,16 +334,18 @@ class OwnerAppTests(AppTestCase):
         self.assertEqual(self.http.post.call_count, 3)
 
     def test_empty_length_response_explains_limit_without_repeating_body_or_retrying(self):
-        empty = upstream("")
-        empty.json.return_value["choices"][0]["finish_reason"] = "length"
-        empty.text = self.key
-        self.http.post.side_effect = [empty]
-        response = turn(self.client, [user("안녕")])
-        self.assert_error(response, 502)
-        self.assertFalse(self.key in response.get_data(as_text=True))
-        self.assertIn(app.BY_ID["gpt"]["name"], response.json["error"])
-        self.assertRegex(response.json["error"], "길이|한도|토큰")
-        self.assertEqual(self.http.post.call_count, 1)
+        for reason in ("length", "max_tokens"):
+            with self.subTest(reason=reason):
+                self.http.post.reset_mock()
+                empty = upstream("", reason)
+                empty.text = self.key
+                self.http.post.side_effect = [empty]
+                response = turn(self.client, [user("안녕")])
+                self.assert_error(response, 502)
+                self.assertFalse(self.key in response.get_data(as_text=True))
+                self.assertIn(app.BY_ID["gpt"]["name"], response.json["error"])
+                self.assertRegex(response.json["error"], "길이|한도|토큰")
+                self.http.post.assert_called_once()
 
     def test_gateway_failures_are_safe_and_release_capacity(self):
         malformed = Mock(status_code=200)

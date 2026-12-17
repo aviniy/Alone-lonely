@@ -88,6 +88,64 @@ class DiscussionTests(AppTestCase):
                 self.assertTrue(self.discuss(messages, ids, "chat")["done"])
                 self.assertEqual(self.gateway.complete.call_count, len(ids))
 
+    def test_continue_requires_private_chat_or_debate(self):
+        messages = [user("질문"), answer()]
+        options = {"participants": ["gpt"], "style": "chat", "continue_reply": True}
+        self.assertEqual(turn(self.site.test_client(), messages, **options).status_code, 401)
+        self.assert_error(turn(app.app.test_client(), messages, **options), 400)
+        self.assert_error(turn(self.client, messages, continue_reply=True), 400)
+        self.gateway.catalog.get.assert_not_called()
+        self.gateway.complete.assert_not_called()
+
+    def test_continue_requires_boolean_and_last_selected_speaker(self):
+        messages = [user("질문"), answer()]
+        options = {"participants": ["gpt", "orbit"], "style": "chat"}
+        for invalid in ("true", 1, 0, [], {}, None):
+            with self.subTest(invalid=invalid):
+                self.assert_error(turn(self.client, messages, continue_reply=invalid, **options), 400)
+        for history, forced in (([user("질문")], None), ([*messages, user("다른 질문")], None),
+                                ([*messages, answer("claude")], None), (messages, "orbit")):
+            with self.subTest(history=history, forced=forced):
+                response = turn(self.client, history, continue_reply=True, forced_agent=forced, **options)
+                self.assert_error(response, 400)
+        self.gateway.catalog.get.assert_not_called()
+        self.gateway.complete.assert_not_called()
+
+    def test_continue_uses_last_speaker_once_even_after_everyone_spoke(self):
+        ids = ["gpt", "orbit"]
+        messages = [user("@루나 코드로 보여 줘"), answer(), answer("orbit", "```python\nif True:\n")]
+        suffix = "    print(42)\n```\n"
+        self.gateway.complete.return_value = suffix
+        for style in ("chat", "debate"):
+            with self.subTest(style=style):
+                self.gateway.complete.reset_mock()
+                result = self.discuss(messages, ids, style, continue_reply=True, next_agent="gpt")
+                self.assertEqual(result, {"done": False, "next_agent": None,
+                                          "message": answer("orbit", suffix)})
+                self.gateway.complete.assert_called_once()
+                agent, history, prompt = self.gateway.complete.call_args.args
+                self.assertEqual(agent["id"], "orbit")
+                self.assertTrue(history[-1]["content"].endswith(messages[-1]["content"]))
+                self.assertIn("남은 내용만", prompt)
+                self.assertNotIn("[[next:", prompt)
+        self.assertTrue(self.discuss(messages, ids, "chat", continue_reply=False)["done"])
+        self.gateway.complete.assert_called_once()
+
+    def test_continuation_can_hit_limit_again_without_handoff_or_retry(self):
+        messages = [user("이야기해 줘"), answer()]
+        self.gateway.complete.return_value = app.Completion(" 다음은 @오빗 의견이야.\n[[next:2]]", True)
+        result = self.discuss(messages, ["gpt", "orbit"], continue_reply=True)
+        self.assertEqual(result["message"], {**answer(content=" 다음은 @오빗 의견이야."), "truncated": True})
+        self.assertIsNone(result["next_agent"])
+        self.gateway.complete.assert_called_once()
+
+    def test_continue_honors_stop_before_model_lookup(self):
+        messages = [user("멈춰"), answer()]
+        result = self.discuss(messages, ["gpt", "orbit"], continue_reply=True)
+        self.assertEqual(result, {"done": True, "reason": "paused"})
+        self.gateway.catalog.get.assert_not_called()
+        self.gateway.complete.assert_not_called()
+
     def test_debate_continues_at_full_history_window_without_repeating_speaker(self):
         ids = ["gpt", "orbit"]
         messages = [user("찬반 의견을 나눠 봐")] + [answer(ids[i % 2]) for i in range(29)]

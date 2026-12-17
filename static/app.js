@@ -9,6 +9,7 @@ const ownerPrefix = "alone:v2:owner:" + location.pathname + ":";
 const storageKey = privateTab ? ownerPrefix + historyId : "alone:v2:" + mode;
 const timeline = $("timeline");
 const input = $("messageInput");
+const maxText = Number(input.dataset.maxText);
 const seedModels = [...document.querySelectorAll(".people [data-id]")].map(button => ({
     id: button.dataset.id, name: button.dataset.name,
     avatar: button.querySelector("img").src.split("/").pop().split(".")[0],
@@ -62,6 +63,10 @@ function runStatus() {
         (debate ? "자유 토론 · " + (room.limit ? room.limit + "회" : "직접 중지") : "한 번씩 답하기");
     $("resumeBtn").hidden = !debate || !!currentRun || !room.messages.length;
     $("resumeBtn").disabled = !readyToSend();
+    const last = room.messages.at(-1);
+    $("resumeBtn").lastChild.textContent = last?.truncated ? "다음 발언" : "계속";
+    const more = $("chat").lastElementChild?.querySelector(".inline-continue");
+    if (more) more.disabled = !!currentRun || !readyToSend() || !room.selected.includes(last?.agent_id);
 }
 
 function renderParticipants() {
@@ -133,6 +138,7 @@ let currentRun = null;
 let picked = null;
 let composing = false;
 let retryAgent = null;
+let retryContinuation = false;
 
 function node(tag, text, className) {
     const el = document.createElement(tag);
@@ -205,32 +211,70 @@ function renderRooms() {
     }
 }
 
-function showMessage(item) {
+function showMessage(item, replace = false) {
     const wrap = node("article", undefined, "message " + item.speaker);
     const bubble = node("div", undefined, "bubble");
     if (item.speaker === "ai") {
         const person = who(item);
         wrap.append(portrait(person));
         bubble.append(node("strong", person.name));
+        const body = node("div", undefined, "body markdown");
+        window.chatText.render(body, item.content);
+        bubble.append(body);
+        if (item.truncated) {
+            const note = node("div", "답변 길이 한도에 도달했어요.", "partial-note");
+            if (live && item === room.messages.at(-1)) {
+                const more = node("button", "이어서 받기", "inline-continue");
+                more.type = "button";
+                more.title = "같은 모델에 한 번 더 요청합니다";
+                more.onclick = () => conversation(null, true);
+                note.append(more);
+            }
+            bubble.append(note);
+        }
+    } else {
+        bubble.append(node("p", item.content, "body"));
     }
     const date = new Date(item.at);
     const time = node("time", clock.format(date));
     time.dateTime = date.toISOString();
     time.title = date.toLocaleString("ko-KR");
-    bubble.append(node("p", item.content, "body"), time);
+    bubble.append(time);
     wrap.append(bubble);
-    $("chat").append(wrap);
+    if (replace) $("chat").lastElementChild.replaceWith(wrap);
+    else $("chat").append(wrap);
+    return wrap;
 }
 
+function nearLatest() {
+    return timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop < 60;
+}
+
+function updateJump() {
+    $("jumpLatest").hidden = !room.messages.length || nearLatest();
+}
+
+timeline.addEventListener("scroll", updateJump, {passive: true});
+const chatObserver = new ResizeObserver(updateJump);
+chatObserver.observe(timeline);
+chatObserver.observe($("chat"));
+$("jumpLatest").onclick = () => { timeline.scrollTop = timeline.scrollHeight; };
+
 function append(item) {
-    const follow = item.speaker === "user" ||
-        timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop < 120;
+    const follow = nearLatest();
     const message = {...item, at: Date.now()};
     room.messages.push(message);
     $("welcome").hidden = true;
-    showMessage(message);
+    $("chat").lastElementChild?.querySelector(".inline-continue")?.remove();
+    const article = showMessage(message);
     save();
-    if (follow) timeline.scrollTop = timeline.scrollHeight;
+    if (item.speaker === "user") {
+        timeline.scrollTop = timeline.scrollHeight;
+    } else if (follow) {
+        // Don't scroll the opening paragraphs of a long reply out of view.
+        const offset = article.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+        timeline.scrollTop += Math.max(0, offset - 12);
+    }
 }
 
 function setPicked(agent) {
@@ -244,7 +288,14 @@ function setPicked(agent) {
 function resize() {
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
-    $("sendBtn").disabled = !input.value.trim() || !readyToSend();
+    const length = [...input.value.trim()].length;
+    const over = length > maxText;
+    const hint = $("lengthHint");
+    hint.hidden = length < maxText * 0.9;
+    hint.classList.toggle("over", over);
+    hint.textContent = length + " / " + maxText + "자" + (over ? " · 나눠서 보내 주세요." : "");
+    input.setAttribute("aria-invalid", String(over));
+    $("sendBtn").disabled = over || !length || !readyToSend();
 }
 
 function notice(text = "", retry = false) {
@@ -416,7 +467,8 @@ function switchRoom(next) {
     renderRooms();
     $("chat").replaceChildren();
     $("welcome").hidden = !!room.messages.length;
-    room.messages.forEach(showMessage);
+    room.messages.forEach(item => showMessage(item));
+    runStatus();
     timeline.scrollTop = timeline.scrollHeight;
 }
 
@@ -440,23 +492,16 @@ function resume() {
     conversation(first);
 }
 
-function recentMessages() {
-    const items = room.messages.slice(-30);
-    if (items.length && !items.some(m => m.speaker === "user")) {
-        const topic = room.messages.findLast(m => m.speaker === "user");
-        if (topic) items[0] = topic;
-    }
-    return items.map(({speaker, agent_id, content}) => ({speaker, agent_id, content}));
-}
-
-async function conversation(first) {
+async function conversation(first, extending = false) {
     if (changingMode || !readyToSend()) return;
+    const last = room.messages.at(-1);
+    if (extending && (!live || currentRun || !last?.truncated || !room.selected.includes(last.agent_id))) return;
     cancel();
     notice();
     const run = new AbortController();
     const debate = live && room.mode === "debate";
     run.count = 0;
-    run.limit = debate ? room.limit : (live ? room.selected.length : 3);
+    run.limit = extending ? 1 : debate ? room.limit : (live ? room.selected.length : 3);
     currentRun = run;
     $("typing").hidden = $("stopBtn").hidden = false;
     runStatus();
@@ -470,14 +515,17 @@ async function conversation(first) {
                 people.get(forced).name + " 작성 중" : "답변을 준비하고 있어요";
             if (!live || run.count) await new Promise(resolve => setTimeout(resolve, live ? 1600 : 550));
             if (currentRun !== run) return;
-            const body = {messages: recentMessages(), forced_agent: followup ? null : forced};
+            const body = {messages: window.chatText.recent(room.messages), forced_agent: followup ? null : forced};
             if (live) Object.assign(body, {participants: room.selected, style: room.mode, next_agent: hint});
+            if (extending) body.continue_reply = true;
             const res = await post("turn", body, run.signal);
             const data = await res.json().catch(() => ({}));
             if (currentRun !== run) return;
             if (webLogin && (res.status === 409 || (live && res.status === 401))) return reloadMode();
-            if (!res.ok || (!data.done && !room.selected.includes(data.message?.agent_id))) {
+            if (!res.ok || (!data.done && (!room.selected.includes(data.message?.agent_id) ||
+                    (extending && data.message.agent_id !== previous.agent_id)))) {
                 retryAgent = forced;
+                retryContinuation = extending;
                 notice(data.error || "응답을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.", true);
                 return;
             }
@@ -485,7 +533,16 @@ async function conversation(first) {
             const message = data.message;
             message.name = who(message).name;
             if (room.selected.includes(data.next_agent)) message.next_agent = data.next_agent;
+            if (extending) {
+                previous.content += message.content;
+                previous.truncated = !!message.truncated;
+                previous.next_agent = message.next_agent;
+                showMessage(previous, true);
+                save();
+                return;
+            }
             append(message);
+            if (message.truncated) return;
             run.count++;
             runStatus();
             forced = null;
@@ -494,6 +551,7 @@ async function conversation(first) {
     } catch {
         if (currentRun === run) {
             retryAgent = forced;
+            retryContinuation = extending;
             notice("연결이 끊겼어요. 메시지는 남아 있어요.", true);
         }
     } finally {
@@ -503,7 +561,7 @@ async function conversation(first) {
 
 function send(text) {
     text = text.trim();
-    if (!text || changingMode) return;
+    if (!text || changingMode || [...text].length > maxText) return;
     const action = command(text);
     if (action === "pause" || (action === "resume" && live && room.mode === "debate" && room.messages.length)) {
         input.value = "";
@@ -577,7 +635,7 @@ if (live) {
         if (!changingMode && !document.hidden) editMembers();
     };
 }
-$("retry").onclick = () => conversation(retryAgent);
+$("retry").onclick = () => conversation(retryAgent, retryContinuation);
 $("openSidebar").onclick = () => sidebar(true);
 $("closeSidebar").onclick = $("scrim").onclick = () => sidebar(false);
 $("moreBtn").onclick = () => menu($("actions").hidden);
