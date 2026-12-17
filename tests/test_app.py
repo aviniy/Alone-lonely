@@ -193,10 +193,12 @@ class OwnerAppTests(AppTestCase):
         self.assert_error(turn(self.client, []), 400)
         self.session.assert_not_called()
 
-    def test_mentioned_speaker_skips_router_and_forcing_is_only_for_opening(self):
-        self.http.post.side_effect = [upstream("  안녕!  "), upstream("GEMINI"), upstream("나도!")]
+    def test_mentioned_speaker_starts_rotation_and_forcing_is_only_for_opening(self):
+        self.application = app.create_app(self.gateway, self.password)
+        client = self.owner_client()
+        self.http.post.side_effect = [upstream("  안녕!  "), upstream("나도!"), upstream("반가워!")]
         messages = [user("  @Haiku 안녕, 루나도!  ")]
-        first = turn(self.client, messages)
+        first = turn(client, messages)
         self.assertEqual(first.json, {"done": False, "message": answer("claude", "안녕!")})
         self.assertEqual(self.http.post.call_count, 1)
         call = self.http.post.call_args
@@ -206,14 +208,23 @@ class OwnerAppTests(AppTestCase):
         self.assertTrue(call.kwargs["headers"]["Authorization"] == f"Bearer {self.key}")
         self.assertEqual(call.kwargs["json"]["model"], app.BY_ID["claude"]["model"])
         messages.append(first.json["message"])
-        second = turn(self.client, messages, forced_agent="gpt")
+        second = turn(client, messages, forced_agent="gpt")
         self.assertEqual(second.json["message"], answer("gemini", "나도!"))
+        self.assertEqual(self.http.post.call_count, 2)
+        self.assertEqual(self.http.post.call_args.kwargs["json"]["model"], app.BY_ID["gemini"]["model"])
         sent = self.http.post.call_args.kwargs["json"]["messages"]
         self.assertEqual(sent[0]["role"], "system")
         self.assertEqual(sent[1:], [
             {"role": "user", "content": "[나] @Haiku 안녕, 루나도!"},
             {"role": "user", "content": "[하이쿠] 안녕!"},
         ])
+        messages.append(second.json["message"])
+        third = turn(client, messages)
+        self.assertEqual(third.json["message"], answer("gpt", "반가워!"))
+        self.assertEqual(self.http.post.call_args.kwargs["json"]["model"], app.BY_ID["gpt"]["model"])
+        messages.append(third.json["message"])
+        self.assertTrue(turn(client, messages).json["done"])
+        self.assertEqual(self.http.post.call_count, 3)
 
     def test_turn_budget_stops_before_gateway_and_resets_on_new_user_message(self):
         messages = [user("안녕"), answer(), answer("claude")]
@@ -224,14 +235,22 @@ class OwnerAppTests(AppTestCase):
         self.assertEqual(response.json["message"], answer("gemini", "다시 시작!"))
         self.assertEqual(self.http.post.call_count, 1)
 
-    def test_router_can_stop_after_a_reply_but_not_before(self):
-        self.http.post.side_effect = [upstream("STOP"), upstream("안녕!"), upstream("stop")]
+    def test_each_speaker_answers_directly_once_and_stop_is_plain_text(self):
+        self.application = app.create_app(self.gateway, self.password, max_turns=8)
+        client = self.owner_client()
+        replies = [("gpt", "STOP"), ("claude", "잠깐 멈출까?"), ("gemini", "다시 출발!")]
+        self.http.post.side_effect = [upstream(text) for _, text in replies]
         messages = [user("안녕")]
-        first = turn(self.client, messages).json
-        self.assertFalse(first["done"])
-        self.assertIn(first["message"]["agent_id"], app.BY_ID)
-        messages.append(first["message"])
-        self.assertEqual(turn(self.client, messages).json, {"done": True, "reason": "finished"})
+        for count, (speaker, text) in enumerate(replies, 1):
+            result = turn(client, messages)
+            self.assertEqual(result.json, {"done": False, "message": answer(speaker, text)})
+            self.assertEqual(self.http.post.call_count, count)
+            payload = self.http.post.call_args.kwargs["json"]
+            self.assertEqual(payload["model"], app.BY_ID[speaker]["model"])
+            self.assertEqual(payload["max_tokens"], 512)
+            self.assertNotIn("temperature", payload)
+            messages.append(result.json["message"])
+        self.assertTrue(turn(client, messages).json["done"])
         self.assertEqual(self.http.post.call_count, 3)
 
     def test_history_is_scoped_to_the_request(self):
@@ -251,7 +270,34 @@ class OwnerAppTests(AppTestCase):
         self.assert_error(turn(self.owner_client(), [user("안녕")]), 429)
         self.session.assert_not_called()
 
-    def test_gateway_failures_are_generic_and_release_capacity(self):
+    def test_upstream_status_errors_identify_the_speaker_without_echoing_details(self):
+        cases = [(401, "gpt", "인증|키"), (402, "claude", "크레딧|잔액"), (429, "gemini", "한도|잠시")]
+        for code, speaker, guidance in cases:
+            with self.subTest(code=code):
+                error = Mock(status_code=code, text=self.key)
+                error.json.return_value = {"error": {"message": self.key}}
+                self.http.post.side_effect = [error]
+                response = turn(self.client, [user("안녕")], forced_agent=speaker)
+                self.assert_error(response, 502)
+                self.assertFalse(self.key in response.get_data(as_text=True))
+                self.assertIn(str(code), response.json["error"])
+                self.assertIn(app.BY_ID[speaker]["name"], response.json["error"])
+                self.assertRegex(response.json["error"], guidance)
+        self.assertEqual(self.http.post.call_count, 3)
+
+    def test_empty_length_response_explains_limit_without_repeating_body_or_retrying(self):
+        empty = upstream("")
+        empty.json.return_value["choices"][0]["finish_reason"] = "length"
+        empty.text = self.key
+        self.http.post.side_effect = [empty]
+        response = turn(self.client, [user("안녕")])
+        self.assert_error(response, 502)
+        self.assertFalse(self.key in response.get_data(as_text=True))
+        self.assertIn(app.BY_ID["gpt"]["name"], response.json["error"])
+        self.assertRegex(response.json["error"], "길이|한도|토큰")
+        self.assertEqual(self.http.post.call_count, 1)
+
+    def test_gateway_failures_are_safe_and_release_capacity(self):
         malformed = Mock(status_code=200)
         malformed.json.return_value = {"choices": []}
         failures = [

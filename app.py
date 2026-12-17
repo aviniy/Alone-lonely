@@ -89,7 +89,21 @@ def parse_turn(data):
 
 
 class GatewayError(Exception):
-    """Upstream details must not appear in client responses."""
+    """Only these local messages are safe to return to the browser."""
+
+    def __init__(self, agent, reason):
+        super().__init__(f"{agent['name']} · {reason}")
+
+
+HTTP_ERRORS = {
+    400: "모델이 요청 형식을 거부했어요. 새 대화에서 짧게 다시 보내 보세요.",
+    401: "학교 API 키를 인증할 수 없어요. 발급 상태와 만료일을 확인해 주세요.",
+    402: "학교 API 크레딧이 부족해요. 사용 가능 잔액을 확인해 주세요.",
+    403: "이 키에 요청 권한이 없어요. 학교 계정의 모델 권한을 확인해 주세요.",
+    404: "사용할 수 없는 모델 또는 API 경로예요. 다른 친구를 지목해 보세요.",
+    413: "메시지가 너무 길어요. 새 대화에서 짧게 다시 보내 보세요.",
+    429: "호출 한도에 도달했어요. 잠시 기다린 뒤 다시 시도해 주세요.",
+}
 
 
 class Gateway:
@@ -101,55 +115,60 @@ class Gateway:
         self.url = url
         self.key = key
 
-    def complete(self, agent, history, prompt, limit):
+    def complete(self, agent, history, prompt):
         payload = {
             "model": agent["model"],
             "messages": [{"role": "system", "content": prompt}, *history],
-            "temperature": 0.8, "max_tokens": limit,
+            "max_tokens": 512,
         }
         try:
             with requests.Session() as client:
                 client.trust_env = False
                 response = client.post(
                     self.url, headers={"Authorization": f"Bearer {self.key}"},
-                    json=payload, timeout=(5, 40), allow_redirects=False,
+                    json=payload, timeout=(6, 75), allow_redirects=False,
                 )
-                if response.status_code != 200:
-                    raise GatewayError
-                value = response.json()["choices"][0]["message"]["content"]
+                status = response.status_code
+                if status != 200:
+                    reason = HTTP_ERRORS.get(status, "학교 API 요청이 실패했어요. 잠시 뒤 다시 시도해 주세요.")
+                    raise GatewayError(agent, f"{reason} (HTTP {status})")
+                choice = response.json()["choices"][0]
+                if not isinstance(choice, dict):
+                    raise ValueError
+                value = choice["message"]["content"]
                 if not isinstance(value, str) or not value.strip():
-                    raise GatewayError
+                    if choice.get("finish_reason") == "length":
+                        raise GatewayError(agent, "토큰 한도에 도달해 답변이 비었어요. 질문을 나눠 보내 보세요.")
+                    raise GatewayError(agent, "모델이 빈 답변을 보냈어요. 다른 친구를 지목해 보세요.")
                 value.encode("utf-8")
                 return value.strip()[:MAX_REPLY]
+        except requests.Timeout:
+            raise GatewayError(agent, "학교 API 응답 시간이 초과됐어요.") from None
+        except requests.exceptions.SSLError:
+            raise GatewayError(agent, "학교 API 보안 연결을 확인할 수 없어요.") from None
+        except requests.ConnectionError:
+            raise GatewayError(agent, "서버에서 학교 API에 연결할 수 없어요.") from None
         except (requests.RequestException, KeyError, TypeError, ValueError, IndexError):
-            raise GatewayError from None
+            raise GatewayError(agent, "학교 API 응답 형식을 읽지 못했어요.") from None
 
     def reply(self, messages, forced):
+        # Each participant gets one reply without a second paid routing request.
+        opening = max(i for i, item in enumerate(messages) if item["speaker"] == "user")
+        turns = len(messages) - opening - 1
+        if turns >= len(AGENTS):
+            return None
+        first = messages[opening + 1]["agent_id"] if turns else forced or AGENTS[0]["id"]
+        agent = AGENTS[(AGENTS.index(BY_ID[first]) + turns) % len(AGENTS)]
         history = []
-        last = messages[-1].get("agent_id")
         for item in messages:
             name = "나" if item["speaker"] == "user" else BY_ID[item["agent_id"]]["name"]
             history.append({"role": "user", "content": f"[{name}] {item['content']}"})
-        who = forced
-        if not who:
-            prompt = (
-                "단체 대화의 다음 화자를 골라. gpt(루나), claude(하이쿠), gemini(제미니), "
-                "STOP 중 ID 하나만 출력해. 직전 발언자가 아닌 다른 사람을 우선하고, "
-                "새 사용자 발언에는 반드시 한 명이 답해. 토론 중에는 다음 의견을 듣고 "
-                "답이 끝났거나 반복되면 STOP을 골라."
-            )
-            who = self.complete(AGENTS[0], history, prompt, 12).casefold()
-            if who == "stop" and last:
-                return None
-            if who not in BY_ID or who == last:
-                who = next(a for a in BY_ID if a != last)
-        agent = BY_ID[who]
         prompt = (
             f"너는 루나, 하이쿠, 제미니와 사용자가 함께 있는 단체 채팅방의 {agent['name']}야. "
             f"{agent['personality']} [나]는 사용자야. 최근 발언에 자연스럽게 이어서 "
             "한두 문장으로 대화해. 이름표를 붙이거나 다른 참가자의 발언까지 쓰지 마."
         )
-        return who, self.complete(agent, history, prompt, 350)
+        return agent["id"], self.complete(agent, history, prompt)
 
 
 def create_app(gateway=None, password=None, max_turns=8, *, web=None):
@@ -228,8 +247,8 @@ def create_app(gateway=None, password=None, max_turns=8, *, web=None):
                 return jsonify(error="답변을 작성 중이에요. 잠시 뒤 다시 시도해 주세요."), 429
             try:
                 reply = target.reply(messages, forced)
-            except GatewayError:
-                return jsonify(error="AI에 연결하지 못했어요. API 설정과 사용량을 확인해 주세요."), 502
+            except GatewayError as error:
+                return jsonify(error=str(error)), 502
             finally:
                 slots.release()
         else:
