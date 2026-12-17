@@ -9,10 +9,124 @@ const ownerPrefix = "alone:v2:owner:" + location.pathname + ":";
 const storageKey = privateTab ? ownerPrefix + historyId : "alone:v2:" + mode;
 const timeline = $("timeline");
 const input = $("messageInput");
-const buttons = [...document.querySelectorAll(".people [data-id]")];
-const people = Object.fromEntries(buttons.map(button => [button.dataset.id, {
-    name: button.dataset.name, avatar: button.querySelector("img").src
-}]));
+const seedModels = [...document.querySelectorAll(".people [data-id]")].map(button => ({
+    id: button.dataset.id, name: button.dataset.name,
+    avatar: button.querySelector("img").src.split("/").pop().split(".")[0],
+    label: button.title, model: button.title, provider: "기본 모델",
+}));
+const people = new Map(seedModels.map(model => [model.id, model]));
+const defaultIds = seedModels.map(model => model.id);
+let catalog = seedModels;
+let warning = "";
+let modelsReady = !live;
+let catalogFetched = 0;
+
+function portrait(person) {
+    if (["luna", "haiku", "gemini"].includes(person.avatar)) {
+        const img = node("img");
+        img.src = "./static/" + person.avatar + ".svg";
+        img.alt = "";
+        return img;
+    }
+    const icon = node("span", [...person.name][0]?.toUpperCase() || "?", "monogram");
+    icon.dataset.tone = window.modelTone(person.id);
+    icon.setAttribute("aria-hidden", "true");
+    return icon;
+}
+
+function who(item) {
+    return people.get(item.agent_id) || {
+        id: item.agent_id, name: item.name || item.agent_id, avatar: null,
+    };
+}
+
+function settings(r) {
+    if (!Array.isArray(r.selected) || !r.selected.length) r.selected = [...defaultIds];
+    r.selected = [...new Set(r.selected.filter(id => typeof id === "string"))].slice(0, 8);
+    if (r.mode !== "chat") r.mode = "debate";
+    if (!Number.isInteger(r.limit) || r.limit < 2 || r.limit > 20) r.limit = 0;
+    return r;
+}
+
+function readyToSend() {
+    return modelsReady && (!live || room.selected.every(id => catalog.some(model => model.id === id)));
+}
+
+function runStatus() {
+    if (!live) return;
+    const debate = room.mode === "debate";
+    const count = currentRun?.count || 0;
+    const label = debate ? "토론" : "대화";
+    $("talkStatus").textContent = currentRun ?
+        label + " 중 · " + count + (currentRun.limit ? "/" + currentRun.limit : "") + "회" :
+        (debate ? "자유 토론 · " + (room.limit ? room.limit + "회" : "직접 중지") : "한 번씩 답하기");
+    $("resumeBtn").hidden = !debate || !!currentRun || !room.messages.length;
+    $("resumeBtn").disabled = !readyToSend();
+}
+
+function renderParticipants() {
+    if (!live) return;
+    const members = room.selected.map(id => people.get(id) || {id, name: id});
+    const list = $("speakerList");
+    list.replaceChildren();
+    $("memberCount").textContent = members.length;
+    $("memberNames").textContent = "나 · " + members.map(x => x.name).join(" · ");
+    $("memberNames").title = $("memberNames").textContent;
+    document.querySelector(".trio").replaceChildren(...members.slice(0, 3).map(portrait));
+    for (const person of members) {
+        const button = node("button");
+        button.type = "button";
+        button.dataset.id = person.id;
+        button.title = person.label || person.name;
+        button.setAttribute("aria-pressed", String(person.id === picked));
+        button.append(portrait(person), node("span", person.name));
+        list.append(button);
+    }
+    $("openMembers").disabled = !modelsReady;
+    if (modelsReady && !readyToSend()) {
+        notice("이 방에 지금 사용할 수 없는 모델이 있어요. 참여 모델을 다시 골라 주세요.");
+    }
+    runStatus();
+}
+
+async function fetchModels() {
+    if (!live) return;
+    try {
+        const res = await fetch("./api/models", {cache: "no-store", signal: AbortSignal.timeout(16000)});
+        if (webLogin && res.status === 401) return reloadMode();
+        const data = await res.json();
+        if (!res.ok || !data.models?.length) throw new Error();
+        catalog = data.models;
+        warning = data.warning || "";
+        catalogFetched = Date.now();
+        for (const model of catalog) people.set(model.id, model);
+    } catch {
+        warning = "모델 목록을 갱신하지 못했어요. 잠시 후 다시 열어 주세요.";
+    }
+    modelsReady = true;
+    renderParticipants();
+    resize();
+}
+
+function editMembers() {
+    if (currentRun) pause();
+    const source = room;
+    window.openParticipantPicker({
+        models: catalog, selected: room.selected, mode: room.mode, limit: room.limit,
+        maxLimit: 20, warning,
+        onApply: options => {
+            if (room !== source || changingMode) return;
+            cancel();
+            Object.assign(room, options);
+            setPicked(null);
+            notice();
+            renderParticipants();
+            resize();
+            save();
+        }
+    });
+}
+
 const clock = new Intl.DateTimeFormat("ko-KR", {hour: "numeric", minute: "2-digit"});
 const drafts = new Map();
 let currentRun = null;
@@ -28,7 +142,7 @@ function node(tag, text, className) {
 }
 
 function newRoom() {
-    return {id: crypto.randomUUID(), messages: []};
+    return settings({id: crypto.randomUUID(), messages: []});
 }
 
 function warnStorage() {
@@ -50,7 +164,7 @@ function loadRooms() {
         if (Array.isArray(payload)) return payload.filter(item => item && typeof item.id === "string" &&
             Array.isArray(item.messages) && item.messages.every(msg =>
                 msg && typeof msg.content === "string" && Number.isFinite(msg.at) &&
-                (msg.speaker === "user" || (msg.speaker === "ai" && Object.hasOwn(people, msg.agent_id)))));
+                (msg.speaker === "user" || (msg.speaker === "ai" && typeof msg.agent_id === "string" && (live || people.has(msg.agent_id)))))).map(settings);
     } catch {
         warnStorage();
     }
@@ -64,7 +178,7 @@ let room = rooms[0];
 function save() {
     try {
         const storage = privateTab ? sessionStorage : localStorage;
-        storage.setItem(storageKey, JSON.stringify(rooms.filter(r => r.messages.length)));
+        storage.setItem(storageKey, JSON.stringify(rooms.filter(r => r.messages.length || (live && r === room))));
         $("storageNotice").hidden = true;
     } catch {
         warnStorage();
@@ -95,11 +209,8 @@ function showMessage(item) {
     const wrap = node("article", undefined, "message " + item.speaker);
     const bubble = node("div", undefined, "bubble");
     if (item.speaker === "ai") {
-        const person = people[item.agent_id];
-        const img = node("img");
-        img.src = person.avatar;
-        img.alt = "";
-        wrap.append(img);
+        const person = who(item);
+        wrap.append(portrait(person));
         bubble.append(node("strong", person.name));
     }
     const date = new Date(item.at);
@@ -124,14 +235,16 @@ function append(item) {
 
 function setPicked(agent) {
     picked = agent;
-    for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.id === picked));
-    input.placeholder = picked ? people[picked].name + "에게 먼저 물어봐" : "메시지를 입력해 봐";
+    for (const button of document.querySelectorAll(".people [data-id]")) {
+        button.setAttribute("aria-pressed", String(button.dataset.id === picked));
+    }
+    input.placeholder = picked ? people.get(picked).name + "에게 먼저 물어봐" : "메시지를 입력해 봐";
 }
 
 function resize() {
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
-    $("sendBtn").disabled = !input.value.trim();
+    $("sendBtn").disabled = !input.value.trim() || !readyToSend();
 }
 
 function notice(text = "", retry = false) {
@@ -144,11 +257,15 @@ function cancel() {
     currentRun?.abort();
     currentRun = null;
     $("typing").hidden = $("stopBtn").hidden = true;
+    runStatus();
 }
 
 function post(endpoint, payload, signal) {
     const headers = {"Content-Type": "application/json", "X-Alone-Client": "web"};
-    if (webLogin && endpoint === "turn") headers["X-Alone-Mode"] = mode;
+    if (webLogin && endpoint === "turn") {
+        headers["X-Alone-Mode"] = mode;
+        if (live) headers["X-Alone-History"] = historyId;
+    }
     return fetch("./api/" + endpoint, {
         method: "POST", headers, body: JSON.stringify(payload), signal, redirect: "error",
     });
@@ -177,6 +294,7 @@ function reloadMode() {
 function concealHistory() {
     if (!privateTab) return;
     $("confirmDelete").close();
+    $("participantPicker")?.close();
     document.body.classList.add("checking-session");
     $("sessionGuard").querySelector("p").textContent = "로그인 상태를 확인하고 있어요.";
     $("checkAgain").hidden = true;
@@ -195,6 +313,7 @@ async function verifySession() {
         document.body.classList.remove("checking-session");
     } catch {
         if (!privateTab || check !== sessionCheck || changingMode) return;
+        cancel();
         concealHistory();
         $("sessionGuard").querySelector("p").textContent = "로그인 상태를 확인할 수 없어요. 연결을 확인해 주세요.";
         $("checkAgain").hidden = false;
@@ -274,6 +393,7 @@ if (webLogin) {
         else verifySession();
     });
     window.addEventListener("pagehide", () => {
+        cancel();
         if (live) concealHistory();
         else $("password").value = "";
     });
@@ -292,6 +412,7 @@ function switchRoom(next) {
         setPicked(null);
         resize();
     }
+    renderParticipants();
     renderRooms();
     $("chat").replaceChildren();
     $("welcome").hidden = !!room.messages.length;
@@ -299,35 +420,77 @@ function switchRoom(next) {
     timeline.scrollTop = timeline.scrollHeight;
 }
 
+function command(text) {
+    const word = text.replace(/[\s,.!?~。！？…]+/gu, "");
+    if (/^(?:다들|얘들아|모두|이제|잠깐|잠시|좀|토론|대화|진짜|제발)*(?:\/?stop|\/?pause|\/멈춤|멈춤|스톱|정지|일시정지|잠깐만?|잠시만|(?:그만|중단|중지)(?:해|하자|해줘|하세요|해라|해주세요)?|멈(?:춰|추자|추세요|추라고(?:했잖아)?|춰라|춰줘|춰주세요|춰요|춰봐|춰주라|추기))$/i.test(word)) return "pause";
+    if (/^(?:\/?resume|\/?continue|계속|계속해|계속해줘|이어가|다시시작|토론재개|재개)$/i.test(word)) return "resume";
+    return "";
+}
+
+function pause() {
+    cancel();
+    notice(live && room.mode === "debate" && room.messages.length ?
+        "토론을 멈췄어요. 계속을 누르거나 새 의견을 보내세요." : "대화를 멈췄어요.");
+}
+
+function resume() {
+    if (currentRun || changingMode || !room.messages.length || !readyToSend()) return;
+    const first = picked;
+    setPicked(null);
+    conversation(first);
+}
+
+function recentMessages() {
+    const items = room.messages.slice(-30);
+    if (items.length && !items.some(m => m.speaker === "user")) {
+        const topic = room.messages.findLast(m => m.speaker === "user");
+        if (topic) items[0] = topic;
+    }
+    return items.map(({speaker, agent_id, content}) => ({speaker, agent_id, content}));
+}
+
 async function conversation(first) {
+    if (changingMode || !readyToSend()) return;
     cancel();
     notice();
     const run = new AbortController();
+    const debate = live && room.mode === "debate";
+    run.count = 0;
+    run.limit = debate ? room.limit : (live ? room.selected.length : 3);
     currentRun = run;
     $("typing").hidden = $("stopBtn").hidden = false;
+    runStatus();
     let forced = first;
     try {
-        const limit = Number(document.body.dataset.limit);
-        for (let i = 0; i < limit; i++) {
-            $("typing").querySelector("span").textContent = forced ?
-                people[forced].name + " 작성 중" : "답변을 준비하고 있어요";
-            if (!live) await new Promise(resolve => setTimeout(resolve, 550));
+        while (!run.limit || run.count < run.limit) {
+            const previous = room.messages.at(-1);
+            const followup = previous.speaker === "ai";
+            const hint = followup ? (forced || previous.next_agent) : null;
+            $("typing").querySelector("span").textContent = forced && !followup ?
+                people.get(forced).name + " 작성 중" : "답변을 준비하고 있어요";
+            if (!live || run.count) await new Promise(resolve => setTimeout(resolve, live ? 1600 : 550));
             if (currentRun !== run) return;
-            const recent = room.messages.slice(-30);
-            const res = await post("turn", {messages: recent, forced_agent: forced}, run.signal);
+            const body = {messages: recentMessages(), forced_agent: followup ? null : forced};
+            if (live) Object.assign(body, {participants: room.selected, style: room.mode, next_agent: hint});
+            const res = await post("turn", body, run.signal);
             const data = await res.json().catch(() => ({}));
             if (currentRun !== run) return;
             if (webLogin && (res.status === 409 || (live && res.status === 401))) return reloadMode();
-            if (!res.ok || (!data.done && !people[data.message?.agent_id])) {
+            if (!res.ok || (!data.done && !room.selected.includes(data.message?.agent_id))) {
                 retryAgent = forced;
                 notice(data.error || "응답을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.", true);
                 return;
             }
             if (data.done) return;
-            append(data.message);
+            const message = data.message;
+            message.name = who(message).name;
+            if (room.selected.includes(data.next_agent)) message.next_agent = data.next_agent;
+            append(message);
+            run.count++;
+            runStatus();
             forced = null;
-            if (!live && i === 2) return;
         }
+        if (debate) notice(run.limit + "번 발언하고 멈췄어요. 계속을 누르면 이어집니다.");
     } catch {
         if (currentRun === run) {
             retryAgent = forced;
@@ -341,6 +504,19 @@ async function conversation(first) {
 function send(text) {
     text = text.trim();
     if (!text || changingMode) return;
+    const action = command(text);
+    if (action === "pause" || (action === "resume" && live && room.mode === "debate" && room.messages.length)) {
+        input.value = "";
+        drafts.delete(room.id);
+        resize();
+        if (action === "pause") pause();
+        else resume();
+        return;
+    }
+    if (!readyToSend()) {
+        notice(modelsReady ? "참여 모델을 먼저 확인해 주세요." : "참여 모델을 불러오는 중이에요.");
+        return;
+    }
     cancel();
     const first = picked;
     setPicked(null);
@@ -381,15 +557,26 @@ input.onkeydown = e => {
         $("chatForm").requestSubmit();
     }
 };
-buttons.forEach(b => b.onclick = () => {
-    setPicked(b.dataset.id === picked ? null : b.dataset.id);
-    input.focus();
+document.querySelector(".people").addEventListener("click", e => {
+    const b = e.target.closest("button[data-id]");
+    if (b) {
+        setPicked(b.dataset.id === picked ? null : b.dataset.id);
+        input.focus();
+    }
 });
 document.querySelectorAll("[data-prompt]").forEach(b => b.onclick = () => send(b.dataset.prompt));
-$("stopBtn").onclick = () => {
-    cancel();
-    notice("대화를 멈췄어요. 새 메시지로 이어 가세요.");
-};
+$("stopBtn").onclick = pause;
+if (live) {
+    $("resumeBtn").onclick = resume;
+    $("openMembers").onclick = async () => {
+        if (currentRun) pause();
+        if (Date.now() - catalogFetched > (warning ? 30000 : 600000)) {
+            $("openMembers").disabled = true;
+            await fetchModels();
+        }
+        if (!changingMode && !document.hidden) editMembers();
+    };
+}
 $("retry").onclick = () => conversation(retryAgent);
 $("openSidebar").onclick = () => sidebar(true);
 $("closeSidebar").onclick = $("scrim").onclick = () => sidebar(false);
@@ -423,7 +610,7 @@ $("confirmDelete").onclose = () => {
 $("exportBtn").onclick = () => {
     menu(false);
     const text = room.messages.map(m => {
-        const name = m.speaker === "user" ? "나" : people[m.agent_id].name;
+        const name = m.speaker === "user" ? "나" : who(m).name;
         return "[" + new Date(m.at).toLocaleString("ko-KR") + "] " + name + "\n" + m.content;
     }).join("\n\n");
     const file = URL.createObjectURL(new Blob(["\uFEFF", text], {type: "text/plain;charset=utf-8"}));
@@ -435,3 +622,4 @@ $("exportBtn").onclick = () => {
 };
 switchRoom(room);
 resize();
+if (live) fetchModels();

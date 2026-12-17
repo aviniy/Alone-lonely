@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import hmac
 import os
+import re
 import sys
 import threading
 import warnings
@@ -17,6 +18,8 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 
 from demo import demo_reply
+from discussion import discuss, is_stop, validate_members
+from model_catalog import CatalogError, ModelCatalog
 
 ROOT = Path(__file__).resolve().parent
 MAX_TEXT = 1500
@@ -52,7 +55,7 @@ def find_mentioned_agent(text):
     return min(hits)[1] if hits else None
 
 
-def parse_turn(data):
+def parse_turn(data, *, custom=False):
     if not isinstance(data, dict):
         raise ValueError
     items = data.get("messages")
@@ -74,16 +77,17 @@ def parse_turn(data):
             last_user = len(messages)
         else:
             agent = item.get("agent_id")
-            if not isinstance(agent, str) or agent not in BY_ID:
+            if not isinstance(agent, str) or (agent not in BY_ID and not (
+                    custom and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:+/-]{0,119}", agent))):
                 raise ValueError
             entry["agent_id"] = agent
         messages.append(entry)
     forced = data.get("forced_agent")
     if last_user is None or (forced is not None and
-                             (not isinstance(forced, str) or forced not in BY_ID)):
+                             (not isinstance(forced, str) or (not custom and forced not in BY_ID))):
         raise ValueError
     turns = len(messages) - last_user - 1
-    if not turns and not forced:
+    if not turns and not forced and not custom:
         forced = find_mentioned_agent(messages[-1]["content"])
     return messages, forced if not turns else None, turns
 
@@ -114,6 +118,13 @@ class Gateway:
             raise ValueError("HTTPS API 주소와 키를 확인해 주세요.")
         self.url = url
         self.key = key
+        self.catalog = ModelCatalog(url, key, AGENTS)
+
+    def models(self):
+        try:
+            return self.catalog.get(), ""
+        except CatalogError:
+            return AGENTS, "학교 모델 목록을 가져오지 못해 기본 모델만 표시합니다."
 
     def complete(self, agent, history, prompt):
         payload = {
@@ -221,6 +232,20 @@ def create_app(gateway=None, password=None, max_turns=8, *, web=None):
                                history_id=session.history_id if session else "",
                                max_turns=max_turns, max_text=MAX_TEXT)
 
+    @app.get("/api/models")
+    def models():
+        target = gateway
+        if web:
+            session = web.current()
+            if not session:
+                return jsonify(error="로그인이 필요해요."), 401
+            target = session.gateway
+        if target is None:
+            return jsonify(error="개인 모드 전용 기능이에요."), 404
+        agents, warning = target.models()
+        fields = ("id", "name", "label", "model", "provider", "avatar")
+        return jsonify(models=[{k: a.get(k) for k in fields} for a in agents], warning=warning)
+
     @app.post("/api/turn")
     def next_turn():
         if not request.is_json or request.headers.get("X-Alone-Client") != "web":
@@ -233,20 +258,44 @@ def create_app(gateway=None, password=None, max_turns=8, *, web=None):
                 session = web.current(touch=True)
                 if not session:
                     return jsonify(error="로그인이 만료됐어요. 다시 로그인해 주세요."), 401
+                if request.headers.get("X-Alone-History", session.history_id) != session.history_id:
+                    return jsonify(error="로그인 상태가 바뀌었어요."), 409
                 target = session.gateway
             elif mode != "demo":
                 return jsonify(error="페이지를 새로고침해 주세요."), 400
+        custom = False
         try:
-            messages, forced, count = parse_turn(request.get_json(silent=True))
+            data = request.get_json(silent=True)
+            custom = target is not None and isinstance(data, dict) and (
+                "participants" in data or "style" in data)
+            messages, forced, count = parse_turn(data, custom=custom)
+            if is_stop(messages[-count - 1]["content"]):
+                return jsonify(done=True, reason="paused")
+            if custom:
+                agents, _ = target.models()
+                by_id = {a["id"]: a for a in agents}
+                members = validate_members(data, by_id)
         except (ValueError, RecursionError):
+            if custom:
+                return jsonify(error="참여 모델과 메시지를 확인해 주세요. 모델을 다시 고를 수 있어요."), 400
             return jsonify(error="메시지 내용이나 길이를 확인해 주세요."), 400
-        if count >= max_turns:
+        if not custom and count >= max_turns:
             return jsonify(done=True, reason="limit")
+        hint = None
         if target is not None:
             if not slots.acquire(blocking=False):
                 return jsonify(error="답변을 작성 중이에요. 잠시 뒤 다시 시도해 주세요."), 429
             try:
-                reply = target.reply(messages, forced)
+                if custom:
+                    result = discuss(target, data, messages, members, by_id)
+                    if not result:
+                        return jsonify(done=True, reason="finished")
+                    speaker, text, hint = result
+                    if not text:
+                        raise GatewayError(by_id[speaker], "답변이 비었어요. 다시 시도해 주세요.")
+                    reply = speaker, text
+                else:
+                    reply = target.reply(messages, forced)
             except GatewayError as error:
                 return jsonify(error=str(error)), 502
             finally:
@@ -256,7 +305,8 @@ def create_app(gateway=None, password=None, max_turns=8, *, web=None):
         if not reply:
             return jsonify(done=True, reason="finished")
         agent_id, text = reply
-        return jsonify(done=False, message={
+        extra = {"next_agent": hint} if custom else {}
+        return jsonify(done=False, **extra, message={
             "speaker": "ai", "agent_id": agent_id, "content": text,
         })
 

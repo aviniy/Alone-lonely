@@ -79,6 +79,28 @@ class WebLoginTests(unittest.TestCase):
         self.assertTrue(f'data-mode="{mode}"'.encode() in page.data)
         self.assertFalse(any(value.encode() in page.data for value in (self.password, self.key)))
 
+    def test_model_picker_and_debate_follow_the_current_login(self):
+        self.make_client()
+        self.gateway.models.return_value = (app.AGENTS, "")
+        self.gateway.complete.return_value = "첫 의견이야. [[next:2]]"
+        path = "/api/models"
+        self.assertEqual(self.client.get(path, base_url=ORIGIN).status_code, 401)
+        self.gateway.models.assert_not_called()
+        self.assertEqual(self.login().status_code, 200)
+        catalog = self.client.get(path, base_url=ORIGIN)
+        self.assertEqual(catalog.status_code, 200)
+        self.assertTrue(catalog.cache_control.no_store)
+        self.assertEqual([a["id"] for a in catalog.json["models"]], ["gpt", "claude", "gemini"])
+        headers = {**WEB, "X-Alone-Mode": "owner", "X-Alone-History": self.history()}
+        debate = {**TURN, "participants": ["claude", "gemini"], "style": "debate"}
+        response = self.post("/api/turn", debate, headers=headers)
+        self.assertEqual(response.json["next_agent"], "gemini")
+        self.assertEqual(self.post("/api/logout", {}).status_code, 200)
+        self.assertEqual(self.client.get(path, base_url=ORIGIN).status_code, 401)
+        self.assertEqual(self.login().status_code, 200)
+        self.assertEqual(self.post("/api/turn", debate, headers=headers).status_code, 409)
+        self.gateway.complete.assert_called_once()
+
     def test_real_vault_round_trip(self):
         self.make_client(real_kdf=True)
         stored = self.vault.read_bytes()
